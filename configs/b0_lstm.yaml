@@ -1,0 +1,49 @@
+# Cấu hình Baseline B0-L: giữ nguyên mọi siêu tham số như B0-G, chỉ đổi decoder sang LSTM
+experiment:
+  name: b0_lstm
+  seed: 42
+  deterministic: true
+  init_source: scratch
+  trained_data: lrs3_subset_1h
+  runs_dir: runs
+
+data:
+  train_manifest: data/manifests/train_1h.tsv
+  val_manifest: data/manifests/val.tsv
+  test_manifest: data/manifests/test.tsv
+  vocab_path: data/manifests/vocab.json
+  num_workers: 0
+
+model:
+  frontend:
+    type: conv3d_2d
+    in_channels: 1
+    stem_channels: 64
+    stage_channels: [64, 128, 256]
+    out_dim: 256
+    temporal_kernel: 5
+    temporal_stride: 1
+    dropout: 0.0
+  encoder:
+    type: bigru
+    hidden_size: 128
+    num_layers: 2
+    dropout: 0.2
+  decoder:
+    type: rnn
+    cell_type: lstm
+    hidden_dim: 256
+    embed_dim: 128
+    num_layers: 2
+    decoder_dropout: 0.2
+
+train:
+  batch_size: 1
+  grad_accum_steps: 8
+  epochs: 30
+  lr: 0.0003
+  weight_decay: 0.0001
+  grad_clip_norm: 5.0
+  use_amp: true
+  max_decode_len: 128
+  device: auto

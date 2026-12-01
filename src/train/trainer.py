@@ -1,0 +1,580 @@
+"""Vòng huấn luyện & xuất artifact thí nghiệm cho cấu hình B0 (T2-4).
+
+Hỗ trợ:
+- CrossEntropyLoss(ignore_index=pad_id) với teacher forcing (tgt_in / tgt_out)
+- batch_size=1 (hoặc >1), Mixed Precision (AMP), Gradient Accumulation, Gradient Clipping
+- Lưu best checkpoint (``best.pt``) theo ``val_loss`` (hoặc ``train_loss`` khi không có val)
+- Xuất ``config.yaml``, ``predictions_val.jsonl``, ``predictions_test.jsonl`` và ``resource.json``
+  dùng chung ``profile_phase``, ``write_json``, ``write_jsonl`` từ ``src/utils/``.
+"""
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+import time
+from typing import Any
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from src.train.config_io import save_yaml
+from src.utils.io import write_json, write_jsonl
+from src.utils.profiler import profile_phase
+
+
+DecodeFn = Callable[[list[int]], str]
+
+
+@dataclass
+class TrainConfig:
+    epochs: int = 1
+    lr: float = 3e-4
+    weight_decay: float = 1e-4
+    grad_accum_steps: int = 1
+    grad_clip_norm: float | None = 5.0
+    use_amp: bool = True
+    max_decode_len: int = 64
+    device: str = "auto"
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "TrainConfig":
+        grad_clip = data.get("grad_clip_norm", 5.0)
+        return cls(
+            epochs=int(data.get("epochs", 1)),
+            lr=float(data.get("lr", 3e-4)),
+            weight_decay=float(data.get("weight_decay", 1e-4)),
+            grad_accum_steps=int(data.get("grad_accum_steps", 1)),
+            grad_clip_norm=None if grad_clip is None else float(grad_clip),
+            use_amp=bool(data.get("use_amp", True)),
+            max_decode_len=int(data.get("max_decode_len", 64)),
+            device=str(data.get("device", "auto")),
+        )
+
+
+def resolve_device(device_spec: str = "auto") -> torch.device:
+    if device_spec == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_spec)
+
+
+def strip_special_tokens(
+    token_ids: Iterable[int],
+    pad_id: int,
+    bos_id: int,
+    eos_id: int,
+) -> list[int]:
+    """Cắt chuỗi token tại EOS đầu tiên và loại bỏ BOS/PAD."""
+    cleaned: list[int] = []
+    for idx in token_ids:
+        token = int(idx)
+        if token == eos_id:
+            break
+        if token in (pad_id, bos_id):
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def default_decode_ids(
+    token_ids: list[int],
+    pad_id: int,
+    bos_id: int,
+    eos_id: int,
+) -> str:
+    cleaned = strip_special_tokens(token_ids, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id)
+    return " ".join(str(tok) for tok in cleaned)
+
+
+def _unpack_batch(batch: Mapping[str, Any] | tuple[Any, ...]) -> dict[str, Any]:
+    if isinstance(batch, Mapping):
+        return {
+            "videos": batch["videos"],
+            "video_lens": batch["video_lens"],
+            "tgt_in": batch["tgt_in"],
+            "tgt_out": batch["tgt_out"],
+            "tgt_lens": batch["tgt_lens"],
+            "ids": batch.get("ids"),
+            "refs": batch.get("refs", batch.get("transcripts")),
+        }
+    if len(batch) < 5:
+        raise ValueError(
+            "Batch tuple must contain at least 5 tensors: "
+            "(videos, video_lens, tgt_in, tgt_out, tgt_lens)"
+        )
+    return {
+        "videos": batch[0],
+        "video_lens": batch[1],
+        "tgt_in": batch[2],
+        "tgt_out": batch[3],
+        "tgt_lens": batch[4],
+        "ids": batch[5] if len(batch) > 5 else None,
+        "refs": batch[6] if len(batch) > 6 else None,
+    }
+
+
+def _count_model_params(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
+
+
+class VSRTrainer:
+    """Engine huấn luyện, đánh giá và xuất artifact cho mô hình VSRSeq2Seq."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        pad_id: int,
+        bos_id: int,
+        eos_id: int,
+        run_dir: str | Path,
+        train_cfg: TrainConfig | Mapping[str, Any] | None = None,
+        full_config: Mapping[str, Any] | None = None,
+        decode_fn: DecodeFn | None = None,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> None:
+        if isinstance(train_cfg, TrainConfig):
+            self.cfg = train_cfg
+        elif isinstance(train_cfg, Mapping):
+            self.cfg = TrainConfig.from_mapping(train_cfg)
+        else:
+            self.cfg = TrainConfig()
+
+        if self.cfg.grad_accum_steps < 1:
+            raise ValueError("grad_accum_steps must be >= 1")
+        if self.cfg.epochs < 1:
+            raise ValueError("epochs must be >= 1")
+
+        self.device = resolve_device(self.cfg.device)
+        self.model = model.to(self.device)
+        self.pad_id = pad_id
+        self.bos_id = bos_id
+        self.eos_id = eos_id
+        self.run_dir = Path(run_dir)
+        self.full_config = dict(full_config) if full_config is not None else {}
+        self.decode_fn: DecodeFn = (
+            decode_fn
+            if decode_fn is not None
+            else (
+                lambda ids: default_decode_ids(
+                    ids, pad_id=self.pad_id, bos_id=self.bos_id, eos_id=self.eos_id
+                )
+            )
+        )
+
+        self.criterion = nn.CrossEntropyLoss(ignore_index=self.pad_id)
+        self.optimizer = (
+            optimizer
+            if optimizer is not None
+            else torch.optim.AdamW(
+                self.model.parameters(),
+                lr=self.cfg.lr,
+                weight_decay=self.cfg.weight_decay,
+            )
+        )
+
+        # Chỉ bật AMP/GradScaler khi chạy trên CUDA (CPU giữ FP32 ổn định).
+        self.amp_enabled = bool(self.cfg.use_amp and self.device.type == "cuda")
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
+
+    def _compute_loss(self, logits: torch.Tensor, tgt_out: torch.Tensor) -> torch.Tensor:
+        return self.criterion(logits.transpose(1, 2), tgt_out)
+
+    def _optimizer_step(self) -> None:
+        if self.cfg.grad_clip_norm is not None and self.cfg.grad_clip_norm > 0:
+            if self.amp_enabled:
+                self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.cfg.grad_clip_norm
+            )
+
+        if self.amp_enabled:
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+
+    def train_one_epoch(self, train_loader: Iterable[Any]) -> float:
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+
+        total_loss = 0.0
+        total_tokens = 0
+        pending_steps = 0
+        accum = self.cfg.grad_accum_steps
+
+        for batch in train_loader:
+            data = _unpack_batch(batch)
+            videos = data["videos"].to(self.device)
+            video_lens = data["video_lens"].to(self.device)
+            tgt_in = data["tgt_in"].to(self.device)
+            tgt_out = data["tgt_out"].to(self.device)
+
+            with torch.amp.autocast(
+                device_type=self.device.type, enabled=self.amp_enabled
+            ):
+                logits = self.model(videos, video_lens, tgt_in)
+                loss = self._compute_loss(logits, tgt_out)
+                scaled_loss = loss / accum
+
+            if self.amp_enabled:
+                self.scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+
+            valid_tokens = int(tgt_out.ne(self.pad_id).sum().item())
+            if valid_tokens > 0:
+                total_loss += float(loss.detach().item()) * valid_tokens
+                total_tokens += valid_tokens
+
+            pending_steps += 1
+            if pending_steps == accum:
+                self._optimizer_step()
+                pending_steps = 0
+
+        if pending_steps > 0:
+            self._optimizer_step()
+
+        return total_loss / max(total_tokens, 1)
+
+    @torch.no_grad()
+    def evaluate_loss(self, loader: Iterable[Any]) -> float:
+        self.model.eval()
+        total_loss = 0.0
+        total_tokens = 0
+
+        for batch in loader:
+            data = _unpack_batch(batch)
+            videos = data["videos"].to(self.device)
+            video_lens = data["video_lens"].to(self.device)
+            tgt_in = data["tgt_in"].to(self.device)
+            tgt_out = data["tgt_out"].to(self.device)
+
+            with torch.amp.autocast(
+                device_type=self.device.type, enabled=self.amp_enabled
+            ):
+                logits = self.model(videos, video_lens, tgt_in)
+                loss = self._compute_loss(logits, tgt_out)
+
+            valid_tokens = int(tgt_out.ne(self.pad_id).sum().item())
+            if valid_tokens > 0:
+                total_loss += float(loss.item()) * valid_tokens
+                total_tokens += valid_tokens
+
+        return total_loss / max(total_tokens, 1)
+
+    @torch.no_grad()
+    def predict_and_export(
+        self,
+        loader: Iterable[Any],
+        output_path: str | Path,
+        max_len: int | None = None,
+    ) -> list[dict[str, Any]]:
+        self.model.eval()
+        decode_limit = self.cfg.max_decode_len if max_len is None else max_len
+        rows: list[dict[str, Any]] = []
+        sample_counter = 0
+
+        for batch in loader:
+            data = _unpack_batch(batch)
+            videos = data["videos"].to(self.device)
+            video_lens = data["video_lens"].to(self.device)
+            tgt_out = data["tgt_out"]
+            batch_ids = data["ids"]
+            batch_refs = data["refs"]
+            batch_size = videos.size(0)
+
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            start = time.perf_counter()
+            with torch.amp.autocast(
+                device_type=self.device.type, enabled=self.amp_enabled
+            ):
+                pred_ids = self.model.greedy_decode(
+                    videos, video_lens, max_len=decode_limit
+                )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            per_sample_ms = elapsed_ms / max(batch_size, 1)
+
+            pred_ids_cpu = pred_ids.detach().cpu().tolist()
+            tgt_out_cpu = tgt_out.detach().cpu().tolist()
+
+            for i in range(batch_size):
+                clip_id = (
+                    str(batch_ids[i])
+                    if batch_ids is not None
+                    else f"sample_{sample_counter:05d}"
+                )
+                ref_text = (
+                    str(batch_refs[i])
+                    if batch_refs is not None
+                    else self.decode_fn(
+                        strip_special_tokens(
+                            tgt_out_cpu[i],
+                            pad_id=self.pad_id,
+                            bos_id=self.bos_id,
+                            eos_id=self.eos_id,
+                        )
+                    )
+                )
+                hyp_text = self.decode_fn(
+                    strip_special_tokens(
+                        pred_ids_cpu[i],
+                        pad_id=self.pad_id,
+                        bos_id=self.bos_id,
+                        eos_id=self.eos_id,
+                    )
+                )
+                rows.append(
+                    {
+                        "id": clip_id,
+                        "ref": ref_text,
+                        "hyp": hyp_text,
+                        "infer_ms": round(per_sample_ms, 3),
+                    }
+                )
+                sample_counter += 1
+
+        write_jsonl(output_path, rows)
+        return rows
+
+    def save_checkpoint(self, path: str | Path, epoch: int, best_metric: float) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "epoch": epoch,
+                "best_metric": best_metric,
+                "model_state_dict": self.model.state_dict(),
+                "optimizer_state_dict": self.optimizer.state_dict(),
+                "pad_id": self.pad_id,
+                "bos_id": self.bos_id,
+                "eos_id": self.eos_id,
+                "config": self.full_config,
+            },
+            target,
+        )
+
+    def fit(
+        self,
+        train_loader: Iterable[Any],
+        val_loader: Iterable[Any] | None = None,
+        test_loader: Iterable[Any] | None = None,
+        preprocess_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Huấn luyện đủ số epoch, lưu best.pt và xuất đủ artifact thí nghiệm."""
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        if self.full_config:
+            save_yaml(self.run_dir / "config.yaml", self.full_config)
+
+        history: list[dict[str, Any]] = []
+        best_metric = float("inf")
+        best_epoch = 0
+        best_ckpt_path = self.run_dir / "best.pt"
+
+        with profile_phase(self.device) as train_stats:
+            for epoch in range(1, self.cfg.epochs + 1):
+                train_loss = self.train_one_epoch(train_loader)
+                val_loss = (
+                    self.evaluate_loss(val_loader) if val_loader is not None else None
+                )
+                metric = val_loss if val_loss is not None else train_loss
+
+                history.append(
+                    {
+                        "epoch": epoch,
+                        "train_loss": train_loss,
+                        "val_loss": val_loss,
+                    }
+                )
+
+                if metric < best_metric:
+                    best_metric = metric
+                    best_epoch = epoch
+                    self.save_checkpoint(best_ckpt_path, epoch=epoch, best_metric=metric)
+
+        # Nạp lại best checkpoint trước khi xuất dự đoán val/test.
+        if best_ckpt_path.exists():
+            ckpt = torch.load(best_ckpt_path, map_location=self.device, weights_only=True)
+            self.model.load_state_dict(ckpt["model_state_dict"])
+
+        infer_sec = 0.0
+        infer_peaks: list[float] = []
+
+        if val_loader is not None:
+            with profile_phase(self.device) as val_infer_stats:
+                self.predict_and_export(val_loader, self.run_dir / "predictions_val.jsonl")
+            infer_sec += float(val_infer_stats["elapsed_sec"])
+            if val_infer_stats["peak_vram_mb"] is not None:
+                infer_peaks.append(float(val_infer_stats["peak_vram_mb"]))
+
+        if test_loader is not None:
+            with profile_phase(self.device) as test_infer_stats:
+                self.predict_and_export(
+                    test_loader, self.run_dir / "predictions_test.jsonl"
+                )
+            infer_sec += float(test_infer_stats["elapsed_sec"])
+            if test_infer_stats["peak_vram_mb"] is not None:
+                infer_peaks.append(float(test_infer_stats["peak_vram_mb"]))
+
+        vram_candidates: list[float] = list(infer_peaks)
+        if train_stats["peak_vram_mb"] is not None:
+            vram_candidates.append(float(train_stats["peak_vram_mb"]))
+        peak_vram_mb = max(vram_candidates) if vram_candidates else None
+
+        resource = {
+            "peak_vram_mb": peak_vram_mb,
+            "train_sec": float(train_stats["elapsed_sec"]),
+            "preprocess_sec": preprocess_sec,
+            "infer_sec": infer_sec,
+            "params": _count_model_params(self.model),
+        }
+        write_json(self.run_dir / "resource.json", resource)
+
+        return {
+            "history": history,
+            "best_epoch": best_epoch,
+            "best_metric": best_metric,
+            "best_checkpoint": str(best_ckpt_path),
+            "resource": resource,
+        }
+
+
+class DummyVSRDataset(Dataset):
+    """Dataset giả lập đúng chuẩn tensor mục 1.3 để smoke-test & test giảm loss."""
+
+    def __init__(
+        self,
+        num_samples: int = 4,
+        min_frames: int = 6,
+        max_frames: int = 10,
+        roi_size: int = 88,
+        vocab_size: int = 32,
+        pad_id: int = 0,
+        bos_id: int = 1,
+        eos_id: int = 2,
+        max_target_len: int = 6,
+        seed: int = 42,
+    ) -> None:
+        self.pad_id = pad_id
+        self.bos_id = bos_id
+        self.eos_id = eos_id
+        self.samples: list[dict[str, Any]] = []
+
+        gen = torch.Generator().manual_seed(seed)
+        first_valid_token = max(pad_id, bos_id, eos_id) + 1
+        if first_valid_token >= vocab_size:
+            raise ValueError("vocab_size must be larger than special token IDs")
+
+        for idx in range(num_samples):
+            t_len = int(
+                torch.randint(min_frames, max_frames + 1, (1,), generator=gen).item()
+            )
+            video = torch.randn(1, t_len, roi_size, roi_size, generator=gen)
+            seq_len = int(
+                torch.randint(2, max_target_len + 1, (1,), generator=gen).item()
+            )
+            tokens = torch.randint(
+                first_valid_token, vocab_size, (seq_len,), generator=gen
+            ).tolist()
+            self.samples.append(
+                {
+                    "id": f"dummy_{idx:03d}",
+                    "video": video,
+                    "tokens": tokens,
+                    "ref": " ".join(str(t) for t in tokens),
+                }
+            )
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return self.samples[index]
+
+
+def _dummy_collate(
+    batch: list[dict[str, Any]],
+    pad_id: int,
+    bos_id: int,
+    eos_id: int,
+) -> dict[str, Any]:
+    batch_size = len(batch)
+    max_t = max(item["video"].size(1) for item in batch)
+    c, _, h, w = batch[0]["video"].shape
+
+    videos = torch.zeros(batch_size, c, max_t, h, w, dtype=torch.float32)
+    video_lens = torch.zeros(batch_size, dtype=torch.long)
+
+    max_l = max(len(item["tokens"]) + 1 for item in batch)
+    tgt_in = torch.full((batch_size, max_l), pad_id, dtype=torch.long)
+    tgt_out = torch.full((batch_size, max_l), pad_id, dtype=torch.long)
+    tgt_lens = torch.zeros(batch_size, dtype=torch.long)
+
+    ids: list[str] = []
+    refs: list[str] = []
+
+    for i, item in enumerate(batch):
+        vid = item["video"]
+        t_len = vid.size(1)
+        videos[i, :, :t_len] = vid
+        video_lens[i] = t_len
+
+        toks = item["tokens"]
+        seq_in = [bos_id] + toks
+        seq_out = toks + [eos_id]
+        seq_len = len(seq_in)
+        tgt_in[i, :seq_len] = torch.tensor(seq_in, dtype=torch.long)
+        tgt_out[i, :seq_len] = torch.tensor(seq_out, dtype=torch.long)
+        tgt_lens[i] = seq_len
+
+        ids.append(item["id"])
+        refs.append(item["ref"])
+
+    return {
+        "videos": videos,
+        "video_lens": video_lens,
+        "tgt_in": tgt_in,
+        "tgt_out": tgt_out,
+        "tgt_lens": tgt_lens,
+        "ids": ids,
+        "refs": refs,
+    }
+
+
+def build_dummy_dataloader(
+    num_samples: int = 4,
+    batch_size: int = 1,
+    min_frames: int = 6,
+    max_frames: int = 10,
+    roi_size: int = 88,
+    vocab_size: int = 32,
+    pad_id: int = 0,
+    bos_id: int = 1,
+    eos_id: int = 2,
+    max_target_len: int = 6,
+    seed: int = 42,
+    shuffle: bool = False,
+) -> DataLoader:
+    dataset = DummyVSRDataset(
+        num_samples=num_samples,
+        min_frames=min_frames,
+        max_frames=max_frames,
+        roi_size=roi_size,
+        vocab_size=vocab_size,
+        pad_id=pad_id,
+        bos_id=bos_id,
+        eos_id=eos_id,
+        max_target_len=max_target_len,
+        seed=seed,
+    )
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        collate_fn=lambda items: _dummy_collate(
+            items, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id
+        ),
+    )

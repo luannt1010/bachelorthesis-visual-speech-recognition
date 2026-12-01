@@ -1,0 +1,138 @@
+from pathlib import Path
+import unittest
+
+import torch
+from torch import nn
+
+from src.models.decoder.rnn_decoder import RNNDecoder
+from src.models.encoder.bigru_encoder import BiGRUEncoder
+from src.models.frontend.cnn_3d_2d import Conv3D2DFrontend
+from src.models.vsr_seq2seq import VSRSeq2Seq, build_vsr_seq2seq
+from src.train.config_io import load_yaml
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PAD_ID = 0
+BOS_ID = 1
+EOS_ID = 2
+VOCAB_SIZE = 12
+
+
+def small_model_config(encoder_type: str, cell_type: str) -> dict:
+    encoder_cfg = (
+        {"type": "bigru", "hidden_size": 8, "num_layers": 2, "dropout": 0.0}
+        if encoder_type == "bigru"
+        else {
+            "type": "conformer",
+            "d_model": 16,
+            "num_layers": 1,
+            "num_heads": 2,
+            "dropout_rate": 0.0,
+        }
+    )
+    return {
+        "frontend": {
+            "type": "conv3d_2d",
+            "in_channels": 1,
+            "stem_channels": 8,
+            "stage_channels": [8, 16],
+            "out_dim": 16,
+            "temporal_kernel": 3,
+            "temporal_stride": 1,
+        },
+        "encoder": encoder_cfg,
+        "decoder": {
+            "type": "rnn",
+            "cell_type": cell_type,
+            "hidden_dim": 16,
+            "embed_dim": 8,
+            "num_layers": 2,
+            "decoder_dropout": 0.0,
+        },
+    }
+
+
+class TestVSRSeq2Seq(unittest.TestCase):
+    def setUp(self):
+        gen = torch.Generator().manual_seed(11)
+        self.videos = torch.randn(2, 1, 5, 32, 32, generator=gen)
+        self.video_lens = torch.tensor([5, 3], dtype=torch.long)
+        self.tgt_in = torch.tensor([[BOS_ID, 4, 5, 6], [BOS_ID, 7, PAD_ID, PAD_ID]])
+        self.tgt_out = torch.tensor([[4, 5, 6, EOS_ID], [7, EOS_ID, PAD_ID, PAD_ID]])
+
+    def test_forward_backward_and_greedy_decode_for_b0_and_p0(self):
+        combos = (
+            ("bigru", "gru"),
+            ("bigru", "lstm"),
+            ("conformer", "gru"),
+        )
+        for enc_type, cell_type in combos:
+            with self.subTest(encoder=enc_type, cell=cell_type):
+                model = build_vsr_seq2seq(
+                    small_model_config(enc_type, cell_type),
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                )
+                self.assertIsInstance(model, VSRSeq2Seq)
+                self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+                self.assertIsInstance(model.decoder, RNNDecoder)
+                self.assertGreater(model.count_parameters(), 0)
+
+                logits = model(self.videos, self.video_lens, self.tgt_in)
+                self.assertEqual(logits.shape, (2, 4, VOCAB_SIZE))
+                self.assertTrue(torch.isfinite(logits).all().item())
+
+                loss = nn.CrossEntropyLoss(ignore_index=PAD_ID)(
+                    logits.transpose(1, 2), self.tgt_out
+                )
+                loss.backward()
+
+                for part_name, module in (
+                    ("frontend", model.frontend),
+                    ("encoder", model.encoder),
+                    ("decoder", model.decoder),
+                ):
+                    with self.subTest(part=part_name):
+                        grads = [p.grad for p in module.parameters() if p.grad is not None]
+                        self.assertGreater(len(grads), 0)
+                        self.assertTrue(
+                            any(torch.count_nonzero(g).item() > 0 for g in grads)
+                        )
+
+                model.eval()
+                pred_ids = model.greedy_decode(
+                    self.videos, self.video_lens, max_len=6
+                )
+                self.assertEqual(pred_ids.size(0), 2)
+                self.assertGreaterEqual(pred_ids.size(1), 1)
+                self.assertLessEqual(pred_ids.size(1), 6)
+                self.assertTrue((pred_ids >= 0).all().item())
+                self.assertTrue((pred_ids < VOCAB_SIZE).all().item())
+
+    def test_builds_b0_gru_and_b0_lstm_from_repo_yaml_configs(self):
+        for cfg_name, expected_rnn in (
+            ("b0_gru.yaml", nn.GRU),
+            ("b0_lstm.yaml", nn.LSTM),
+        ):
+            with self.subTest(config=cfg_name):
+                cfg = load_yaml(REPO_ROOT / "configs" / cfg_name)
+                model = build_vsr_seq2seq(
+                    cfg["model"],
+                    vocab_size=30,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                )
+                self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+                self.assertIsInstance(model.encoder, BiGRUEncoder)
+                self.assertIsInstance(model.decoder, RNNDecoder)
+                self.assertIsInstance(model.decoder.decoder, expected_rnn)
+                self.assertEqual(model.encoder.out_dim, 256)
+                self.assertEqual(model.decoder.decoder.hidden_size, 256)
+                self.assertEqual(model.decoder.decoder.num_layers, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
