@@ -1,0 +1,30 @@
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+/htmlcov/
+
+# Local environments and editor settings
+/.venv/
+/venv/
+/.env
+/.env.*
+!/.env.example
+!/.env.sample
+!/.env.template
+/.vscode/
+.DS_Store
+Thumbs.db
+
+# Local checkout of the upstream AV-HuBERT repository
+/av_hubert/
+
+# Datasets, checkpoints, and generated experiment outputs
+/data/raw/
+/data/processed/
+/checkpoints/
+/runs/
