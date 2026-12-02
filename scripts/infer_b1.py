@@ -7,16 +7,16 @@ from src.utils.seed import seed_everything
 from src.utils.profiler import profile_phase
 from src.utils.io import write_jsonl, write_json
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 class InferB1:
-    def __init__(self, cfg_path: str, device="cpu", seed=42):
+    def __init__(self, cfg_path: str, device=None, seed=42):
         from src.models.b1_avhubert.infer_wrapper import InferAVHuBert
         self.wrapper = InferAVHuBert(cfg_path, device)
         self.seed = seed
         seed_everything(seed)
 
-    def preidct(self, manifest_path: str, out_dir: str):
+    def predict(self, manifest_path: str, out_dir: str):
         df = pd.read_csv(manifest_path, sep="\t", dtype=str, keep_default_na=False)
         roi_paths = df['roi_path']
         ids = df['id']
@@ -81,7 +81,7 @@ def get_args():
     parser.add_argument("--manifest_path", type=str, required=True)
     parser.add_argument("--out_dir", type=str, default=ROOT)
     parser.add_argument("--cfg_path", type=str, required=True)
-    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
