@@ -88,7 +88,7 @@ def get_args():
 def main():
     args = get_args()
     infer_b1 = InferB1(args.cfg_path, args.device, args.seed)
-    infer_b1.preidct(args.manifest_path, args.out_dir)
+    infer_b1.predict(args.manifest_path, args.out_dir)
 
 if __name__ == "__main__":
     main()
