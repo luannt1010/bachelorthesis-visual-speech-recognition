@@ -130,7 +130,7 @@ class TestInferB1Runner(unittest.TestCase):
             {"id": "val/speaker/00001", "roi_path": self.roi_paths[0], "split": "val"},
         ])
 
-        infer_b1.InferB1(CONFIG_PATH).preidct(self.manifest, self.out_dir)
+        infer_b1.InferB1(CONFIG_PATH).predict(self.manifest, self.out_dir)
 
         rows = read_jsonl(self.out_dir / "predictions_val.jsonl")
         self.assertEqual([row["id"] for row in rows], ["val/speaker/00001"])
@@ -147,7 +147,7 @@ class TestInferB1Runner(unittest.TestCase):
                     for split in splits
                 ])
                 with self.assertRaisesRegex(ValueError, "one train, val, or test split"):
-                    runner.preidct(self.manifest, self.out_dir)
+                    runner.predict(self.manifest, self.out_dir)
                 self.assertFalse(self.out_dir.exists())
         self.wrapper.predict_roi.assert_not_called()
 
@@ -159,7 +159,7 @@ class TestInferB1Runner(unittest.TestCase):
         ])
 
         with self.assertRaises(FileNotFoundError):
-            infer_b1.InferB1(CONFIG_PATH).preidct(self.manifest, self.out_dir)
+            infer_b1.InferB1(CONFIG_PATH).predict(self.manifest, self.out_dir)
 
         self.wrapper.predict_roi.assert_called_once()
         self.assertFalse(self.out_dir.exists())
