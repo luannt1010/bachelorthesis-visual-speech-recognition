@@ -1,0 +1,649 @@
+"""Sinh bộ manifest `.tsv` 8 cột chuẩn VSR-VN (`T1-2`).
+
+Schema bắt buộc (`docs/TASK_P1.md` mục 1.2):
+  `id`, `video_path`, `roi_path`, `num_frames`, `duration_sec`, `speaker_id`, `transcript`, `split`
+
+Assertion bắt buộc trước khi ghi (UTF-8, LF `\\n`):
+  1. Mỗi tệp manifest chỉ chứa đúng 1 giá trị `split` (`train`, `val`, hoặc `test`).
+  2. Tách `val.tsv` bằng `--seed` (mặc định 42), 0% giao `speaker_id` giữa `train`/`val`/`test`,
+     tự loại bỏ mọi nhóm `train`/`val` trùng `speaker_id` với `test`.
+  3. Sinh các tập con lồng nhau nghiêm ngặt:
+     `overfit_16.tsv ⊂ train_1h.tsv ⊂ train_5h.tsv ⊂ train_10h.tsv` (hỗ trợ `--hours 1 5 10 30`),
+     phân tầng theo `speaker_id` và độ dài câu.
+  4. `id` duy nhất không chứa `\\t\\r\\n:`, `transcript` 1 dòng chuẩn `NFC` bảo toàn dấu,
+     đường dẫn `video_path` và `roi_path` là POSIX tương đối tính từ gốc repo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import itertools
+import json
+import math
+import random
+import sys
+import unicodedata
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.inspect_data import inspect_records, load_dataset_records
+from src.data.sources import (
+    DEFAULT_FPS,
+    MANIFEST_COLUMNS,
+    VALID_SPLITS,
+    RawSampleRecord,
+    is_valid_clip_id,
+    safe_filename_component,
+    validate_relative_posix_path,
+)
+
+
+@dataclass(frozen=True)
+class ManifestRow:
+    """Một dòng manifest 8 cột tương thích `VSRDataset`, `finetune_b1.py` và `aggregate_benchmark.py`."""
+
+    id: str
+    video_path: str
+    roi_path: str
+    num_frames: int
+    duration_sec: float
+    speaker_id: str
+    transcript: str
+    split: str
+
+
+def _configure_utf8_stdout() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError, AttributeError):
+            return
+
+
+def _hour_tier_name(hours: float) -> str:
+    if float(hours).is_integer():
+        return f"train_{int(hours)}h"
+    return f"train_{hours:g}h"
+
+
+def _build_roi_path(
+    dataset: str,
+    split: str,
+    speaker_id: str,
+    clip_id: str,
+    used_paths: set[str],
+) -> str:
+    safe_spk = safe_filename_component(speaker_id)
+    stem_candidate = clip_id
+    for prefix in (f"trainval/{speaker_id}/", f"test/{speaker_id}/", f"{speaker_id}/"):
+        if stem_candidate.startswith(prefix):
+            stem_candidate = stem_candidate[len(prefix) :]
+            break
+    safe_clip = safe_filename_component(stem_candidate)
+    roi_path = f"data/processed/roi/{dataset}/{split}/{safe_spk}/{safe_clip}.npy"
+    if roi_path in used_paths:
+        import hashlib
+
+        digest = hashlib.sha1(clip_id.encode("utf-8")).hexdigest()[:6]
+        roi_path = f"data/processed/roi/{dataset}/{split}/{safe_spk}/{safe_clip}_{digest}.npy"
+    used_paths.add(roi_path)
+    return roi_path
+
+
+def _records_to_manifest_rows(
+    records: Sequence[RawSampleRecord],
+    *,
+    dataset: str,
+    split: str,
+) -> list[ManifestRow]:
+    used_paths: set[str] = set()
+    rows: list[ManifestRow] = []
+    for rec in sorted(records, key=lambda r: (r.speaker_id, r.clip_id)):
+        assert rec.num_frames is not None and rec.num_frames > 0
+        assert rec.duration_sec is not None and rec.duration_sec > 0
+        roi_path = _build_roi_path(dataset, split, rec.speaker_id, rec.clip_id, used_paths)
+        rows.append(
+            ManifestRow(
+                id=rec.clip_id,
+                video_path=rec.video_path,
+                roi_path=roi_path,
+                num_frames=int(rec.num_frames),
+                duration_sec=round(float(rec.duration_sec), 4),
+                speaker_id=rec.speaker_id,
+                transcript=rec.transcript,
+                split=split,
+            )
+        )
+    return rows
+
+
+def _duration_bucket(duration_sec: float, p33: float, p66: float) -> int:
+    if duration_sec <= p33:
+        return 0
+    if duration_sec <= p66:
+        return 1
+    return 2
+
+
+def stratified_select_by_hours(
+    rows: Sequence[ManifestRow],
+    target_hours: float,
+    seed: int,
+) -> list[ManifestRow]:
+    """Chọn tập con phân tầng theo `speaker_id` và nhóm độ dài câu đạt `target_hours`."""
+    if not rows:
+        return []
+    target_sec = max(0.0, float(target_hours) * 3600.0)
+    if target_sec <= 0.0:
+        return []
+
+    durations = sorted(r.duration_sec for r in rows)
+    n = len(durations)
+    p33 = durations[min(n - 1, max(0, int(0.33 * (n - 1))))]
+    p66 = durations[min(n - 1, max(0, int(0.66 * (n - 1))))]
+
+    rng = random.Random(seed)
+    by_speaker: dict[str, dict[int, list[ManifestRow]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        bucket = _duration_bucket(row.duration_sec, p33, p66)
+        by_speaker[row.speaker_id][bucket].append(row)
+
+    speakers = sorted(by_speaker.keys())
+    rng.shuffle(speakers)
+    for spk in speakers:
+        for bucket in (0, 1, 2):
+            by_speaker[spk][bucket].sort(key=lambda r: r.id)
+            rng.shuffle(by_speaker[spk][bucket])
+
+    selected: list[ManifestRow] = []
+    acc_sec = 0.0
+    round_idx = 0
+    while acc_sec < target_sec:
+        made_progress = False
+        for spk in speakers:
+            buckets = by_speaker[spk]
+            picked: ManifestRow | None = None
+            for offset in range(3):
+                b = (round_idx + offset) % 3
+                if buckets[b]:
+                    picked = buckets[b].pop(0)
+                    break
+            if picked is not None:
+                selected.append(picked)
+                acc_sec += picked.duration_sec
+                made_progress = True
+                if acc_sec >= target_sec:
+                    break
+        if not made_progress:
+            break
+        round_idx += 1
+
+    return sorted(selected, key=lambda r: (r.speaker_id, r.id))
+
+
+def select_overfit_subset(
+    rows: Sequence[ManifestRow],
+    count: int = 16,
+    seed: int = 42,
+) -> list[ManifestRow]:
+    """Chọn `count` clip ngắn-trung bình phân bổ đều theo speaker để kiểm thử overfit."""
+    if not rows or count <= 0:
+        return []
+    if len(rows) <= count:
+        return list(rows)
+
+    rng = random.Random(seed)
+    by_speaker: dict[str, list[ManifestRow]] = defaultdict(list)
+    for row in rows:
+        by_speaker[row.speaker_id].append(row)
+
+    speakers = sorted(by_speaker.keys())
+    rng.shuffle(speakers)
+    for spk in speakers:
+        # Ưu tiên clip ngắn vừa (nhanh chạy overfit nhưng không cụt) và ổn định theo seed.
+        by_speaker[spk].sort(key=lambda r: (abs(r.duration_sec - 2.5), r.duration_sec, r.id))
+
+    selected: list[ManifestRow] = []
+    while len(selected) < count:
+        progressed = False
+        for spk in speakers:
+            if by_speaker[spk]:
+                selected.append(by_speaker[spk].pop(0))
+                progressed = True
+                if len(selected) >= count:
+                    break
+        if not progressed:
+            break
+    return sorted(selected, key=lambda r: (r.speaker_id, r.id))
+
+
+def split_speakers_by_hours(
+    records: Sequence[RawSampleRecord],
+    *,
+    target_hours: float,
+    max_ratio: float,
+    seed: int,
+    min_remaining_speakers: int = 1,
+) -> tuple[list[RawSampleRecord], list[RawSampleRecord]]:
+    """Tách một nhóm speaker độc lập ra khỏi pool sao cho còn tối thiểu `min_remaining_speakers`."""
+    if target_hours <= 0.0 or not records:
+        return list(records), []
+
+    by_spk: dict[str, list[RawSampleRecord]] = defaultdict(list)
+    for rec in records:
+        by_spk[rec.speaker_id].append(rec)
+
+    speakers = sorted(by_spk.keys())
+    if len(speakers) <= min_remaining_speakers:
+        raise ValueError(
+            f"Cần ít nhất {min_remaining_speakers + 1} speaker để tách tập độc lập, "
+            f"hiện chỉ có {len(speakers)}."
+        )
+
+    rng = random.Random(seed)
+    rng.shuffle(speakers)
+
+    total_sec = sum(float(r.duration_sec or 0.0) for r in records)
+    target_sec = float(target_hours) * 3600.0
+    if 0.0 < max_ratio < 1.0 and total_sec > 0.0:
+        target_sec = min(target_sec, total_sec * max_ratio)
+
+    picked_rows: list[RawSampleRecord] = []
+    picked_speakers: set[str] = set()
+    acc_sec = 0.0
+    max_pickable = len(speakers) - min_remaining_speakers
+
+    for spk in speakers[:max_pickable]:
+        if acc_sec >= target_sec and len(picked_speakers) > 0:
+            break
+        spk_rows = by_spk[spk]
+        picked_rows.extend(spk_rows)
+        picked_speakers.add(spk)
+        acc_sec += sum(float(r.duration_sec or 0.0) for r in spk_rows)
+
+    remaining_rows = [r for r in records if r.speaker_id not in picked_speakers]
+    return remaining_rows, picked_rows
+
+
+def validate_manifests(
+    manifests: Mapping[str, Sequence[ManifestRow]],
+    *,
+    dataset: str,
+    hour_tiers: Sequence[float],
+    strict_proper_subsets: bool = True,
+) -> None:
+    """Assertion toàn diện trước khi ghi đĩa các tệp `.tsv`."""
+    for name, rows in manifests.items():
+        if not rows:
+            raise AssertionError(f"Manifest {name!r} is empty")
+        expected_split = "val" if name == "val" else ("test" if name == "test" else "train")
+        splits_present = {r.split for r in rows}
+        if splits_present != {expected_split}:
+            raise AssertionError(
+                f"Manifest {name!r} must contain only split={expected_split!r}, got {splits_present}"
+            )
+
+        seen_ids: set[str] = set()
+        seen_rois: set[str] = set()
+        for row in rows:
+            if not is_valid_clip_id(row.id):
+                raise AssertionError(f"[{name}] Invalid clip id: {row.id!r}")
+            if row.id in seen_ids:
+                raise AssertionError(f"[{name}] Duplicate clip id: {row.id!r}")
+            seen_ids.add(row.id)
+
+            if row.split not in VALID_SPLITS:
+                raise AssertionError(f"[{name}] Invalid split: {row.split!r}")
+
+            if not row.transcript or any(ch in row.transcript for ch in "\t\r\n"):
+                raise AssertionError(f"[{name}] Transcript must be non-empty single-line: {row.id!r}")
+            if not unicodedata.is_normalized("NFC", row.transcript):
+                raise AssertionError(f"[{name}] Transcript is not NFC normalized: {row.id!r}")
+
+            validate_relative_posix_path(row.video_path, allow_tar_member=True)
+            validate_relative_posix_path(row.roi_path, allow_tar_member=False)
+            expected_prefix = f"data/processed/roi/{dataset}/{row.split}/"
+            if not row.roi_path.startswith(expected_prefix) or not row.roi_path.endswith(".npy"):
+                raise AssertionError(
+                    f"[{name}] roi_path {row.roi_path!r} must match {expected_prefix}<speaker>/<clip>.npy"
+                )
+            if row.roi_path in seen_rois:
+                raise AssertionError(f"[{name}] Duplicate roi_path {row.roi_path!r}")
+            seen_rois.add(row.roi_path)
+
+            if row.num_frames <= 0:
+                raise AssertionError(f"[{name}] num_frames must be > 0 for {row.id!r}")
+            if not math.isfinite(row.duration_sec) or row.duration_sec <= 0.0:
+                raise AssertionError(f"[{name}] Invalid duration_sec for {row.id!r}")
+
+    sorted_tiers = sorted({float(h) for h in hour_tiers})
+    largest_name = _hour_tier_name(sorted_tiers[-1])
+    largest_train = manifests[largest_name]
+    val_rows = manifests.get("val", ())
+    test_rows = manifests.get("test", ())
+
+    spk_train = {r.speaker_id for r in largest_train}
+    spk_val = {r.speaker_id for r in val_rows}
+    spk_test = {r.speaker_id for r in test_rows}
+    if spk_train & spk_val:
+        raise AssertionError(f"Speaker leakage train vs val: {sorted(spk_train & spk_val)}")
+    if spk_train & spk_test:
+        raise AssertionError(f"Speaker leakage train vs test: {sorted(spk_train & spk_test)}")
+    if spk_val & spk_test:
+        raise AssertionError(f"Speaker leakage val vs test: {sorted(spk_val & spk_test)}")
+
+    ids_train = {r.id for r in largest_train}
+    ids_val = {r.id for r in val_rows}
+    ids_test = {r.id for r in test_rows}
+    if ids_train & ids_val:
+        raise AssertionError("Clip ID overlap between train and val")
+    if ids_train & ids_test:
+        raise AssertionError("Clip ID overlap between train and test")
+    if ids_val & ids_test:
+        raise AssertionError("Clip ID overlap between val and test")
+
+    chain_names = ["overfit_16"] + [_hour_tier_name(h) for h in sorted_tiers]
+    for smaller_name, larger_name in itertools.pairwise(chain_names):
+        smaller_by_id = {r.id: r for r in manifests[smaller_name]}
+        larger_by_id = {r.id: r for r in manifests[larger_name]}
+        smaller_ids = set(smaller_by_id.keys())
+        larger_ids = set(larger_by_id.keys())
+        if not smaller_ids.issubset(larger_ids):
+            raise AssertionError(
+                f"Nesting violation: {smaller_name} is not a subset of {larger_name}"
+            )
+        for clip_id, row_small in smaller_by_id.items():
+            if larger_by_id[clip_id] != row_small:
+                raise AssertionError(
+                    f"Row mismatch between {smaller_name} and {larger_name} for {clip_id!r}"
+                )
+        if strict_proper_subsets and not (smaller_ids < larger_ids):
+            raise AssertionError(
+                f"Strict nesting violation: {smaller_name} ({len(smaller_ids)}) "
+                f"must be a proper subset of {larger_name} ({len(larger_ids)})"
+            )
+
+
+def build_manifests_from_records(
+    records: Sequence[RawSampleRecord],
+    *,
+    dataset: str,
+    raw_root: Path,
+    repo_root: Path = REPO_ROOT,
+    hours: Sequence[float] = (1.0, 5.0, 10.0),
+    val_hours: float = 2.0,
+    val_ratio: float = 0.2,
+    overfit_size: int = 16,
+    seed: int = 42,
+    min_duration_sec: float = 0.0,
+    max_duration_sec: float = 25.0,
+    strict_proper_subsets: bool | None = None,
+) -> tuple[dict[str, list[ManifestRow]], dict[str, Any]]:
+    """Lọc hợp lệ, tách speaker độc lập, tạo tập con lồng nhau và kiểm tra assertions."""
+    if not hours:
+        raise ValueError("--hours must contain at least one positive hour budget")
+    sorted_hours = sorted({float(h) for h in hours})
+    if any(h <= 0 for h in sorted_hours):
+        raise ValueError(f"All --hours values must be positive, got {sorted_hours}")
+
+    valid_records, error_rows, inspect_summary = inspect_records(
+        records,
+        raw_root=raw_root,
+        repo_root=repo_root,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+        verify_decode=False,
+    )
+    if not valid_records:
+        raise ValueError("No valid records found after filtering")
+
+    test_pool = [r for r in valid_records if r.split == "test"]
+    test_speakers = {r.speaker_id for r in test_pool}
+
+    val_pool_pre = [
+        r for r in valid_records if r.split == "val" and r.speaker_id not in test_speakers
+    ]
+    val_speakers_pre = {r.speaker_id for r in val_pool_pre}
+
+    train_pool = [
+        r
+        for r in valid_records
+        if r.split == "train"
+        and r.speaker_id not in test_speakers
+        and r.speaker_id not in val_speakers_pre
+    ]
+
+    # Đối với GRID (mặc định không có thư mục test riêng): nếu có >= 3 speaker thì tách 1 speaker test.
+    if not test_pool and dataset == "grid":
+        train_speakers = {r.speaker_id for r in train_pool}
+        if len(train_speakers) >= 3:
+            train_pool, test_pool = split_speakers_by_hours(
+                train_pool,
+                target_hours=min(val_hours, 1.0),
+                max_ratio=0.2,
+                seed=seed + 100,
+                min_remaining_speakers=2,
+            )
+
+    if val_pool_pre:
+        val_pool = val_pool_pre
+    else:
+        train_pool, val_pool = split_speakers_by_hours(
+            train_pool,
+            target_hours=val_hours,
+            max_ratio=val_ratio,
+            seed=seed,
+            min_remaining_speakers=1,
+        )
+
+    if not train_pool:
+        raise ValueError("Train pool is empty after speaker-disjoint val/test splitting")
+
+    all_train_rows = _records_to_manifest_rows(train_pool, dataset=dataset, split="train")
+    val_rows = _records_to_manifest_rows(val_pool, dataset=dataset, split="val") if val_pool else []
+    test_rows = (
+        _records_to_manifest_rows(test_pool, dataset=dataset, split="test") if test_pool else []
+    )
+
+    total_train_hours = sum(r.duration_sec for r in all_train_rows) / 3600.0
+    if strict_proper_subsets is None:
+        strict_flag = total_train_hours >= sorted_hours[-1]
+    else:
+        strict_flag = bool(strict_proper_subsets)
+
+    manifests: dict[str, list[ManifestRow]] = {}
+    largest_h = sorted_hours[-1]
+    current_pool = stratified_select_by_hours(all_train_rows, target_hours=largest_h, seed=seed)
+    manifests[_hour_tier_name(largest_h)] = current_pool
+
+    for idx, hour_val in enumerate(reversed(sorted_hours[:-1]), start=1):
+        current_pool = stratified_select_by_hours(
+            current_pool,
+            target_hours=hour_val,
+            seed=seed + idx,
+        )
+        manifests[_hour_tier_name(hour_val)] = current_pool
+
+    smallest_train = manifests[_hour_tier_name(sorted_hours[0])]
+    manifests["overfit_16"] = select_overfit_subset(
+        smallest_train, count=overfit_size, seed=seed
+    )
+    if val_rows:
+        manifests["val"] = val_rows
+    if test_rows:
+        manifests["test"] = test_rows
+
+    validate_manifests(
+        manifests,
+        dataset=dataset,
+        hour_tiers=sorted_hours,
+        strict_proper_subsets=strict_flag,
+    )
+
+    summary = {
+        "dataset": dataset,
+        "seed": seed,
+        "hours_requested": sorted_hours,
+        "strict_proper_subsets": strict_flag,
+        "total_train_pool_hours": round(total_train_hours, 4),
+        "inspect_summary": inspect_summary,
+        "dropped_errors": len(error_rows),
+        "splits": {
+            name: {
+                "num_samples": len(rows),
+                "num_speakers": len({r.speaker_id for r in rows}),
+                "duration_sec": round(sum(r.duration_sec for r in rows), 2),
+                "duration_hr": round(sum(r.duration_sec for r in rows) / 3600.0, 4),
+            }
+            for name, rows in manifests.items()
+        },
+    }
+    return manifests, summary
+
+
+def write_manifest_tsv(path: Path, rows: Sequence[ManifestRow]) -> Path:
+    """Ghi tệp `.tsv` 8 cột chuẩn UTF-8, xuống dòng LF `\\n`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(MANIFEST_COLUMNS)
+        for row in rows:
+            writer.writerow(
+                [
+                    row.id,
+                    row.video_path,
+                    row.roi_path,
+                    row.num_frames,
+                    f"{row.duration_sec:.4f}",
+                    row.speaker_id,
+                    row.transcript,
+                    row.split,
+                ]
+            )
+    tmp_path.replace(path)
+    return path
+
+
+def write_manifests_bundle(
+    out_dir: Path,
+    manifests: Mapping[str, Sequence[ManifestRow]],
+    summary: Mapping[str, Any],
+) -> dict[str, Path]:
+    """Ghi toàn bộ tệp `.tsv` và `manifest_summary.json` vào `out_dir`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
+    for name, rows in manifests.items():
+        target = out_dir / f"{name}.tsv"
+        write_manifest_tsv(target, rows)
+        written[name] = target
+
+    summary_payload = dict(summary)
+    summary_payload["files"] = {name: path.name for name, path in written.items()}
+    (out_dir / "manifest_summary.json").write_text(
+        json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return written
+
+
+def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sinh bộ manifest 8 cột chống rò rỉ speaker và tập con lồng nhau (T1-2)."
+    )
+    parser.add_argument(
+        "--dataset",
+        choices=("vicocktail", "grid", "lrs3"),
+        default="vicocktail",
+    )
+    parser.add_argument("--raw-dir", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    parser.add_argument("--hours", nargs="+", type=float, default=[1.0, 5.0, 10.0])
+    parser.add_argument("--val-hours", type=float, default=2.0)
+    parser.add_argument("--val-ratio", type=float, default=0.2)
+    parser.add_argument("--overfit-size", type=int, default=16)
+    parser.add_argument("--fps", type=float, default=DEFAULT_FPS)
+    parser.add_argument("--min-duration-sec", type=float, default=0.0)
+    parser.add_argument("--max-duration-sec", type=float, default=25.0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--include-noisy-test", action="store_true")
+    parser.add_argument("--preserve-case", action="store_true")
+    parser.add_argument("--test-speakers", nargs="*", default=None)
+    parser.add_argument(
+        "--strict-subsets",
+        dest="strict_subsets",
+        action="store_true",
+        default=None,
+    )
+    parser.add_argument(
+        "--allow-capped-subsets",
+        dest="strict_subsets",
+        action="store_false",
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    _configure_utf8_stdout()
+    args = parse_args(argv)
+    repo_root = args.repo_root.resolve()
+    raw_dir = (
+        args.raw_dir.resolve()
+        if args.raw_dir is not None
+        else (repo_root / "data" / "raw" / args.dataset).resolve()
+    )
+    if args.out_dir is not None:
+        out_dir = args.out_dir if args.out_dir.is_absolute() else (repo_root / args.out_dir)
+    elif args.dataset == "vicocktail":
+        out_dir = repo_root / "data" / "manifests"
+    else:
+        out_dir = repo_root / "data" / "manifests" / args.dataset
+
+    records = load_dataset_records(
+        args.dataset,
+        raw_dir,
+        repo_root=repo_root,
+        fps=args.fps,
+        include_noisy_test=bool(args.include_noisy_test),
+        lowercase=not args.preserve_case,
+        test_speakers=set(args.test_speakers or ()),
+    )
+    manifests, summary = build_manifests_from_records(
+        records,
+        dataset=args.dataset,
+        raw_root=raw_dir,
+        repo_root=repo_root,
+        hours=args.hours,
+        val_hours=args.val_hours,
+        val_ratio=args.val_ratio,
+        overfit_size=args.overfit_size,
+        seed=args.seed,
+        min_duration_sec=args.min_duration_sec,
+        max_duration_sec=args.max_duration_sec,
+        strict_proper_subsets=args.strict_subsets,
+    )
+    written = write_manifests_bundle(out_dir, manifests, summary)
+
+    print("=" * 72)
+    print(f"[Manifest:{args.dataset}] Đã xuất {len(written)} tệp TSV tại: {out_dir.as_posix()}")
+    for name, path in written.items():
+        info = summary["splits"][name]
+        print(
+            f"  - {path.name:16s}: {info['num_samples']:6d} mẫu | "
+            f"{info['num_speakers']:4d} speakers | {info['duration_hr']:.3f}h"
+        )
+    print("=" * 72)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

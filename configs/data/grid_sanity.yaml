@@ -1,0 +1,45 @@
+# Option A Pipeline Sanity Check & Speaker-Disjoint English Reference: GRID
+protocol: option_a
+dataset: grid
+subset_name: grid_sanity
+role: pipeline_sanity_and_en_reference
+language: en
+seed: 42
+
+speakers_sample: [s1, s2]
+speaker_disjoint: true
+lab_vocabulary_warning: "GRID has a constrained 51-word lab grammar; never equate GRID WER with natural speech."
+
+modality:
+  input_modality: visual_only
+  strip_audio: true
+
+text_normalization:
+  unicode_normalization: NFC
+  preserve_diacritics: true       # Shared pipeline setting; English text remains unaffected
+  lowercase: true
+  wer_unit: whitespace_syllable   # Whitespace-delimited words/tokens for shared harness parity
+
+paths:
+  raw_dir: data/raw/grid
+  roi_cache_dir: data/processed/grid/roi_96x96
+  manifest_dir: experiments/manifests/grid
+  train_manifest: experiments/manifests/grid/train_10h.tsv
+  val_manifest: experiments/manifests/grid/val.tsv
+  test_manifest: experiments/manifests/grid/test.tsv
+
+preprocessing:
+  precropped_lip_roi: false       # Must run full face detection + landmark alignment + mouth ROI crop
+  skip_face_detection: false      # Mandatory for GRID and Web Dashboard MVP
+  roi_size: [96, 96]
+  roi_height: 96
+  roi_width: 96
+  fps: 25.0
+  target_fps: 25.0
+  strip_audio: true
+  input_modality: visual_only
+  grayscale: false
+  face_detector: mediapipe
+  max_missing_face_ratio: 0.10
+  min_duration_sec: 0.5
+  max_duration_sec: 6.0
