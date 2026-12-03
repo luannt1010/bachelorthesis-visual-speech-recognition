@@ -1,0 +1,27 @@
+seed: 42
+device: "cuda:0"
+train_manifest: data/manifests/train_5h.tsv
+val_manifest: data/manifests/val.tsv
+test_manifest: data/manifests/test.tsv
+encoder_checkpoint: checkpoints/base_lrs3_iter5.pt
+pretraining_data: LRS3
+avhubert_user_dir: av_hubert/avhubert
+fairseq_recipe: base_lrs3_30h
+run_dir: runs/b1_5h_seed42
+vocab_size: 1000
+
+train:
+  batch_size: 1
+  num_workers: 0
+  grad_accum_steps: 4
+  lr: 0.0003
+  max_update: 10000
+  warmup_steps: 1000
+  freeze_finetune_updates: 500
+  fp16: true
+
+generation:
+  beam: 5
+  max_len_a: 1.0
+  max_len_b: 0
+  lenpen: 1.0
