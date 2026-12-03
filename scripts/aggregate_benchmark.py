@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import math
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean, stdev
@@ -10,7 +11,6 @@ from statistics import mean, stdev
 import yaml
 
 from src.utils.io import read_json, read_jsonl
-
 
 ROOT = Path(__file__).resolve().parents[1]
 FIELDS = (
@@ -66,6 +66,12 @@ def _read_eval_report(run_dir, split):
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError(f"{run_dir}: expected a non-negative integer for {short.upper()}")
         result[short] = value
+    norm = metrics.get("normalization")
+    if norm is not None and not isinstance(norm, dict):
+        raise ValueError(f"{run_dir}: expected mapping for normalization, got {type(norm).__name__}")
+    result["normalization"] = (
+        None if norm is None else json.dumps(norm, sort_keys=True, ensure_ascii=False)
+    )
     return result
 
 
@@ -118,7 +124,10 @@ def read_run(run_dir, split):
     predictions = read_jsonl(run_dir / f"predictions_{split}.jsonl")
     if not predictions:
         raise ValueError(f"{run_dir}: empty {split} predictions")
-    refs = {record["id"]: record["ref"] for record in predictions}
+    refs = {
+        record["id"]: unicodedata.normalize("NFC", record["ref"]).strip()
+        for record in predictions
+    }
     if len(refs) != len(predictions):
         raise ValueError(f"{run_dir}: duplicate clip IDs in {split} predictions")
     # Keep runs with different reference clips out of the same seed group.
@@ -147,6 +156,12 @@ def summarize_runs(rows):
     summary = []
     for key, group in groups.items():
         result = dict(zip(GROUP_FIELDS, key))
+        normalizations = {row.get("normalization") for row in group}
+        if len(normalizations) > 1:
+            raise ValueError(
+                f"Inconsistent normalization settings for {result['experiment']} on {result['split']}: "
+                f"{sorted(str(item) for item in normalizations)}"
+            )
         seeds = [row["seed"] for row in group]
         if len(set(seeds)) != len(seeds):
             raise ValueError(f"Duplicate seeds for {result['experiment']} on {result['split']}")
@@ -169,7 +184,7 @@ def write_reports(rows, summary, out_dir, split):
     csv_path = out_dir / f"runs_{split}.csv"
     md_path = out_dir / f"summary_{split}.md"
     with csv_path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=FIELDS)
+        writer = csv.DictWriter(file, fieldnames=FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
