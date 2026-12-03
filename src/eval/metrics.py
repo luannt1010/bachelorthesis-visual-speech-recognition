@@ -311,7 +311,7 @@ def compute_corpus_metrics(
         "n_empty_ref": int(n_empty_ref),
         "wer_unit": "whitespace",
         "normalization": {
-            "unicode": "NFC",
+            "unicode_normalization": "NFC",
             "preserve_diacritics": True,
             "lowercase": bool(lowercase),
             "strip_punctuation": bool(strip_punctuation),
