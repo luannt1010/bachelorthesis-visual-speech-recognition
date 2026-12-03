@@ -27,14 +27,19 @@ VALID_SPLITS = ("train", "val", "test")
 
 
 def infer_split(predictions_path: Path, explicit_split: str | None) -> str | None:
-    if explicit_split is not None:
-        return explicit_split
     stem = predictions_path.stem
+    file_split: str | None = None
     if stem.startswith("predictions_"):
         candidate = stem.removeprefix("predictions_")
         if candidate in VALID_SPLITS:
-            return candidate
-    return None
+            file_split = candidate
+
+    if explicit_split is not None and file_split is not None and explicit_split != file_split:
+        raise ValueError(
+            f"Split mismatch: predictions filename {predictions_path.name!r} indicates "
+            f"{file_split!r}, but --split={explicit_split!r} was requested"
+        )
+    return explicit_split if explicit_split is not None else file_split
 
 
 def resolve_out_dir(

@@ -2,10 +2,12 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import yaml
 
 from scripts import aggregate_benchmark, run_multiseed
+from scripts.evaluate import evaluate_predictions
 from scripts.evaluate import main as evaluate_cli_main
 from src.eval.metrics import (
     compute_cer,
@@ -179,6 +181,179 @@ class TestEvalMetricsAndScript(unittest.TestCase):
             self.assertEqual(test_agg["wer"], 0.0)
             self.assertEqual(test_agg["cer"], 0.0)
             self.assertEqual((test_agg["s"], test_agg["d"], test_agg["i"]), (0, 0, 0))
+
+    def test_aggregate_rejects_mismatched_normalization_within_group(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runs_dir = root / "runs" / "benchmark_5h"
+            train_manifest = root / "train_5h.tsv"
+            train_manifest.write_text("id\tduration_sec\nt1\t18000\n", encoding="utf-8")
+
+            preds = [{"id": "val/01", "ref": "Hello World", "hyp": "hello world", "infer_ms": 12.0}]
+            run_rows = []
+            for seed, extra_flags in ((42, []), (43, ["--preserve-case"])):
+                run_dir = runs_dir / f"b0_gru_seed{seed}"
+                run_dir.mkdir(parents=True)
+                (run_dir / "config.yaml").write_text(
+                    yaml.safe_dump(
+                        {
+                            "experiment": {"name": "b0_gru", "seed": seed, "init_source": "scratch"},
+                            "data": {
+                                "train_manifest": str(train_manifest),
+                                "val_manifest": str(root / "val.tsv"),
+                                "test_manifest": str(root / "test.tsv"),
+                            },
+                            "model": {"decoder": {"cell_type": "gru"}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                write_json(
+                    run_dir / "resource.json",
+                    {
+                        "peak_vram_mb": None,
+                        "train_sec": 10.0,
+                        "preprocess_sec": 0.5,
+                        "infer_sec": 0.2,
+                        "params": 500,
+                    },
+                )
+                pred_path = run_dir / "predictions_val.jsonl"
+                write_jsonl(pred_path, preds)
+                out_dir = run_dir / "eval" / "val"
+                report = evaluate_cli_main(
+                    ["--predictions", str(pred_path), "--out-dir", str(out_dir), *extra_flags]
+                )
+                self.assertEqual(
+                    set(report["normalization"].keys()),
+                    {"unicode_normalization", "preserve_diacritics", "lowercase", "strip_punctuation"},
+                )
+                run_rows.append(aggregate_benchmark.read_run(run_dir, "val"))
+
+            self.assertEqual(run_rows[0]["wer"], 0.0)
+            self.assertEqual(run_rows[1]["wer"], 1.0)
+            with self.assertRaisesRegex(ValueError, "Inconsistent normalization"):
+                aggregate_benchmark.summarize_runs(run_rows)
+
+            with (
+                self.assertRaisesRegex(ValueError, "Inconsistent normalization"),
+                patch.object(
+                    sys,
+                    "argv",
+                    ["aggregate_benchmark", "--runs-dir", str(runs_dir), "--split", "val"],
+                ),
+            ):
+                aggregate_benchmark.main()
+
+    def test_evaluate_rejects_split_mismatch_without_overwriting_val(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            run_dir = root / "b0_gru_seed42"
+            run_dir.mkdir(parents=True)
+            test_preds = run_dir / "predictions_test.jsonl"
+            write_jsonl(test_preds, [{"id": "test/01", "ref": "xin chào", "hyp": "xin chào"}])
+
+            val_eval_dir = run_dir / "eval" / "val"
+            sentinel_path = val_eval_dir / "eval_report.json"
+            sentinel = {"split": "val", "wer": 0.123, "cer": 0.05, "s": 1, "d": 0, "i": 0}
+            write_json(sentinel_path, sentinel)
+
+            with self.assertRaisesRegex(ValueError, "Split mismatch"):
+                evaluate_predictions(test_preds, out_dir=val_eval_dir, split="val")
+            with self.assertRaisesRegex(ValueError, "Split mismatch"):
+                evaluate_cli_main(["--predictions", str(test_preds), "--split", "val"])
+            self.assertEqual(read_json(sentinel_path), sentinel)
+
+            # Kiểm tra thêm khi eval/val chưa tồn tại thì không tự tạo thư mục rỗng.
+            fresh_dir = root / "fresh_run"
+            fresh_preds = fresh_dir / "predictions_test.jsonl"
+            write_jsonl(fresh_preds, [{"id": "test/01", "ref": "hello", "hyp": "hello"}])
+            with self.assertRaisesRegex(ValueError, "Split mismatch"):
+                evaluate_cli_main(["--predictions", str(fresh_preds), "--split", "val"])
+            self.assertFalse((fresh_dir / "eval" / "val").exists())
+
+            # Tên file tùy ý không theo mẫu predictions_<split> vẫn cho phép truyền --split.
+            custom_preds = fresh_dir / "custom_preds.jsonl"
+            write_jsonl(custom_preds, [{"id": "val/01", "ref": "hello", "hyp": "hello"}])
+            custom_report = evaluate_cli_main(
+                ["--predictions", str(custom_preds), "--split", "val", "--out-dir", str(fresh_dir / "custom_eval")]
+            )
+            self.assertEqual(custom_report["split"], "val")
+
+    def test_aggregate_eval_set_hash_matches_between_nfc_b0_and_nfd_b1(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            train_manifest = root / "train_5h.tsv"
+            train_manifest.write_text("id\tduration_sec\nt1\t18000\n", encoding="utf-8")
+            val_manifest = root / "val.tsv"
+            test_manifest = root / "test.tsv"
+            val_manifest.touch()
+            test_manifest.touch()
+
+            b0_dir = root / "b0_gru_seed42"
+            b0_dir.mkdir()
+            (b0_dir / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "experiment": {"name": "b0_gru", "seed": 42, "init_source": "scratch"},
+                        "data": {
+                            "train_manifest": str(train_manifest),
+                            "val_manifest": str(val_manifest),
+                            "test_manifest": str(test_manifest),
+                        },
+                        "model": {"decoder": {"cell_type": "gru"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            write_json(
+                b0_dir / "resource.json",
+                {"peak_vram_mb": None, "train_sec": 10.0, "preprocess_sec": 1.0, "infer_sec": 0.2, "params": 100},
+            )
+            b0_preds = b0_dir / "predictions_val.jsonl"
+            write_jsonl(
+                b0_preds,
+                [{"id": "val/01", "ref": "Xin chào Việt Nam", "hyp": "xin chào việt nam", "infer_ms": 15.0}],
+            )
+            evaluate_cli_main(["--predictions", str(b0_preds), "--out-dir", str(b0_dir / "eval" / "val")])
+
+            b1_dir = root / "b1_finetune_seed42"
+            b1_dir.mkdir()
+            (b1_dir / "config.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "seed": 42,
+                        "encoder_checkpoint": "checkpoints/base_lrs3_iter5.pt",
+                        "pretraining_data": "LRS3",
+                        "fairseq_recipe": "base_lrs3_30h",
+                        "train_manifest": str(train_manifest),
+                        "val_manifest": str(val_manifest),
+                        "test_manifest": str(test_manifest),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            write_json(
+                b1_dir / "resource.json",
+                {"peak_vram_mb": None, "train_sec": 20.0, "preprocess_sec": 2.0, "infer_sec": 0.3, "params": 200},
+            )
+            b1_preds = b1_dir / "predictions_val.jsonl"
+            write_jsonl(
+                b1_preds,
+                [
+                    {
+                        "id": "val/01",
+                        "ref": "  Xin cha\u0300o Vie\u0323\u0302t Nam  ",
+                        "hyp": "xin chào việt nam",
+                        "infer_ms": 22.0,
+                    }
+                ],
+            )
+            evaluate_cli_main(["--predictions", str(b1_preds), "--out-dir", str(b1_dir / "eval" / "val")])
+
+            b0_row = aggregate_benchmark.read_run(b0_dir, "val")
+            b1_row = aggregate_benchmark.read_run(b1_dir, "val")
+            self.assertEqual(b0_row["eval_set"], b1_row["eval_set"])
 
 
 if __name__ == "__main__":
