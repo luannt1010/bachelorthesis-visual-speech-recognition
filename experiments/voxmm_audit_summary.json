@@ -1,0 +1,370 @@
+{
+  "module_a_sources": {
+    "interjection": {
+      "file_path": "data/raw/inspect/interjection_list.txt",
+      "total_lines": 50,
+      "unique_normalized": 57,
+      "samples": [
+        "uhh",
+        "yeah",
+        "oh",
+        "mhm",
+        "aha",
+        "umm",
+        "ahh",
+        "wow",
+        "boom",
+        "whoa",
+        "hmm",
+        "meh",
+        "huh",
+        "eh",
+        "mm"
+      ],
+      "status": "reused_local"
+    },
+    "facetrack_probe": {
+      "env_var": "DATA_FACETRACK_URL",
+      "configured": true,
+      "url_sanitized": "https://6wdmc44s.r.ap-northeast-2.awstrack.me/L0/https:%2F%2Fcn01.mmai.io%2Fdownload%2Fvoxmm%3Fkey=<redacted>%26file=vmm_facetrack.zip/1/010c01a1fbcfaf91-cf80ad05-4886-4138-9bc0-3deebfa8023e-000000/-dHfCfKbwnMbMEcP55vTyK74pWI=258",
+      "final_url_sanitized": "https://cn01.mmai.io/download/voxmm?<query-redacted>",
+      "probe_method": "GET Range 0-1023",
+      "status_code": 200,
+      "content_length_bytes": null,
+      "content_length_mb": null,
+      "content_length_gb": null,
+      "content_type": "text/html; charset=utf-8",
+      "filename": "data_facetrack_url",
+      "redirect_count": 1,
+      "error": null
+    },
+    "facetrack_zip_inspection": {
+      "inspected": true,
+      "zip_path": "data/raw/inspect/vmm_facetrack.zip",
+      "total_files": 289,
+      "total_compressed_mb": 303.05,
+      "total_uncompressed_mb": 1123.52,
+      "extensions": {
+        ".json": 289
+      },
+      "content_kind": "COORDINATES_ONLY",
+      "has_embedded_video_or_frames": false,
+      "conclusion": "vmm_facetrack.zip CHỈ CHỨA TỌA ĐỘ KHUNG MẶT / METADATA (JSON/CSV/PKL), KHÔNG chứa video hay ảnh cắt sẵn -> BẮT BUỘC phải tự tải video YouTube.",
+      "samples": [
+        {
+          "member": "face_track/MF2e2NeT-wA.json",
+          "size_bytes": 11287482,
+          "preview": "{\n\t\"version\": \"1.0.0\",\n\t\"frame_size\": [\n\t\t1280,\n\t\t720\n\t],\n\t\"FPS\": 25,\n\t\"face_tracks\": [\n\t\t{\n\t\t\t\"track_index\": 0,\n\t\t\t\"confidence\": 1.941303,\n\t\t\t\"frame\": [\n\t\t\t\t106,\n\t\t\t\t107,\n\t\t\t\t108,\n\t\t\t\t109,\n\t\t\t\t110,\n\t\t\t\t111,"
+        },
+        {
+          "member": "face_track/bjZKHyUcAjM.json",
+          "size_bytes": 297622,
+          "preview": "{\n\t\"version\": \"1.0.0\",\n\t\"frame_size\": [\n\t\t1280,\n\t\t720\n\t],\n\t\"FPS\": 25,\n\t\"face_tracks\": [\n\t\t{\n\t\t\t\"track_index\": 0,\n\t\t\t\"confidence\": 3.694562,\n\t\t\t\"frame\": [\n\t\t\t\t0,\n\t\t\t\t1,\n\t\t\t\t2,\n\t\t\t\t3,\n\t\t\t\t4,\n\t\t\t\t5,"
+        }
+      ]
+    },
+    "wav_probe": {
+      "env_var": "DATA_WAV_URL",
+      "configured": true,
+      "url_sanitized": "https://6wdmc44s.r.ap-northeast-2.awstrack.me/L0/https:%2F%2Fcn01.mmai.io%2Fdownload%2Fvoxmm%3Fkey=<redacted>%26file=vmm_wav.zip/1/010c01a1fbcfaf91-cf80ad05-4886-4138-9bc0-3deebfa8023e-000000/xaRRIfpyF0DNBhJ4MyuqlbRG_7k=258",
+      "final_url_sanitized": "https://cn01.mmai.io/download/voxmm?<query-redacted>",
+      "probe_method": "GET Range 0-1023",
+      "status_code": 200,
+      "content_length_bytes": null,
+      "content_length_mb": null,
+      "content_length_gb": null,
+      "content_type": "text/html; charset=utf-8",
+      "filename": "data_wav_url",
+      "redirect_count": 1,
+      "error": null
+    },
+    "wav_downloaded": false,
+    "wav_modality_policy": "vmm_wav.zip là dữ liệu âm thanh (audio). Theo quy tắc minh bạch modality của VSR-VN, TUYỆT ĐỐI KHÔNG dùng làm đầu vào cho suy luận `visual_only`."
+  },
+  "module_b_metadata": {
+    "total_json_files": 289,
+    "split_overlap_video_ids": [],
+    "missing_json_for_splits": [],
+    "splits": {
+      "train": {
+        "num_videos": 247,
+        "multi_speaker_videos": 194,
+        "video_duration_sec": 365658.0,
+        "utterance_duration_sec": 289260.79,
+        "on_screen_duration_sec": 132347.58,
+        "overlapped_duration_sec": 3953.96,
+        "total_segments": 101985,
+        "total_transitions": 16711,
+        "filter_off_screen": 57055,
+        "filter_overlapped": 2949,
+        "filter_empty_or_interjection": 1004,
+        "clean_segments": 40977,
+        "clean_singing_segments": 4,
+        "clean_segment_duration_sec": 122865.49,
+        "clean_facetrack_duration_sec": 115095.79,
+        "clean_non_singing_duration_sec": 122840.08,
+        "video_duration_hr": 101.572,
+        "utterance_duration_hr": 80.35,
+        "on_screen_duration_hr": 36.763,
+        "overlapped_duration_hr": 1.098,
+        "clean_segment_duration_hr": 34.129,
+        "clean_facetrack_duration_hr": 31.971,
+        "clean_non_singing_duration_hr": 34.122,
+        "unique_speakers_all": 2227,
+        "unique_speakers_clean": 751
+      },
+      "test": {
+        "num_videos": 42,
+        "multi_speaker_videos": 42,
+        "video_duration_sec": 27722.0,
+        "utterance_duration_sec": 22553.84,
+        "on_screen_duration_sec": 11481.64,
+        "overlapped_duration_sec": 920.47,
+        "total_segments": 9030,
+        "total_transitions": 3495,
+        "filter_off_screen": 4441,
+        "filter_overlapped": 1077,
+        "filter_empty_or_interjection": 99,
+        "clean_segments": 3413,
+        "clean_singing_segments": 0,
+        "clean_segment_duration_sec": 9122.51,
+        "clean_facetrack_duration_sec": 8691.53,
+        "clean_non_singing_duration_sec": 9122.51,
+        "video_duration_hr": 7.701,
+        "utterance_duration_hr": 6.265,
+        "on_screen_duration_hr": 3.189,
+        "overlapped_duration_hr": 0.256,
+        "clean_segment_duration_hr": 2.534,
+        "clean_facetrack_duration_hr": 2.414,
+        "clean_non_singing_duration_hr": 2.534,
+        "unique_speakers_all": 367,
+        "unique_speakers_clean": 125
+      },
+      "unassigned": {
+        "num_videos": 0,
+        "multi_speaker_videos": 0,
+        "video_duration_sec": 0.0,
+        "utterance_duration_sec": 0.0,
+        "on_screen_duration_sec": 0.0,
+        "overlapped_duration_sec": 0.0,
+        "total_segments": 0,
+        "total_transitions": 0,
+        "filter_off_screen": 0,
+        "filter_overlapped": 0,
+        "filter_empty_or_interjection": 0,
+        "clean_segments": 0,
+        "clean_singing_segments": 0,
+        "clean_segment_duration_sec": 0.0,
+        "clean_facetrack_duration_sec": 0.0,
+        "clean_non_singing_duration_sec": 0.0,
+        "video_duration_hr": 0.0,
+        "utterance_duration_hr": 0.0,
+        "on_screen_duration_hr": 0.0,
+        "overlapped_duration_hr": 0.0,
+        "clean_segment_duration_hr": 0.0,
+        "clean_facetrack_duration_hr": 0.0,
+        "clean_non_singing_duration_hr": 0.0,
+        "unique_speakers_all": 0,
+        "unique_speakers_clean": 0
+      },
+      "all": {
+        "num_videos": 289,
+        "multi_speaker_videos": 236,
+        "video_duration_sec": 393380.0,
+        "utterance_duration_sec": 311814.63,
+        "on_screen_duration_sec": 143829.22,
+        "overlapped_duration_sec": 4874.43,
+        "total_segments": 111015,
+        "total_transitions": 20206,
+        "filter_off_screen": 61496,
+        "filter_overlapped": 4026,
+        "filter_empty_or_interjection": 1103,
+        "clean_segments": 44390,
+        "clean_singing_segments": 4,
+        "clean_segment_duration_sec": 131987.99,
+        "clean_facetrack_duration_sec": 123787.32,
+        "clean_non_singing_duration_sec": 131962.58,
+        "video_duration_hr": 109.272,
+        "utterance_duration_hr": 86.615,
+        "on_screen_duration_hr": 39.953,
+        "overlapped_duration_hr": 1.354,
+        "clean_segment_duration_hr": 36.663,
+        "clean_facetrack_duration_hr": 34.385,
+        "clean_non_singing_duration_hr": 36.656,
+        "unique_speakers_all": 2594,
+        "unique_speakers_clean": 876
+      }
+    },
+    "speaker_leakage": {
+      "train_unique_speakers_all": 2227,
+      "test_unique_speakers_all": 367,
+      "overlap_all_count": 0,
+      "overlap_all_pct_of_test": 0.0,
+      "overlap_all_sample": [],
+      "train_unique_speakers_clean": 751,
+      "test_unique_speakers_clean": 125,
+      "overlap_clean_count": 0,
+      "overlap_clean_pct_of_test": 0.0,
+      "overlap_clean_sample": []
+    },
+    "clean_sentence_length_stats": {
+      "word_count": {
+        "count": 44390,
+        "min": 1.0,
+        "p10": 2.0,
+        "p25": 4.0,
+        "p50": 7.0,
+        "mean": 9.556,
+        "p75": 13.0,
+        "p90": 20.0,
+        "max": 60.0
+      },
+      "word_buckets": {
+        "2_3_words": 6644,
+        "8_15_words": 14179,
+        "4_7_words": 12571,
+        "1_word": 3277,
+        "16_plus_words": 7719
+      },
+      "duration_sec": {
+        "count": 44390,
+        "min": 0.148,
+        "p10": 0.841,
+        "p25": 1.353,
+        "p50": 2.335,
+        "mean": 2.973,
+        "p75": 3.869,
+        "p90": 5.843,
+        "max": 21.63
+      },
+      "duration_buckets": {
+        "1_2s": 12388,
+        "lt_1s": 6396,
+        "2_5s": 19084,
+        "5_10s": 5677,
+        "ge_10s": 845
+      }
+    }
+  },
+  "module_c_youtube": {
+    "total_videos": 289,
+    "unique_urls": 289,
+    "oembed": {
+      "status_counts": {
+        "unavailable_404": 20,
+        "available": 255,
+        "restricted_401_403": 14
+      },
+      "alive_by_split": {
+        "train": 222,
+        "test": 33
+      },
+      "total_by_split": {
+        "train": 247,
+        "test": 42
+      },
+      "dead_or_restricted_pct": 11.76,
+      "clean_train_hr": 32.803,
+      "clean_test_hr": 2.021,
+      "clean_facetrack_train_hr": 30.726,
+      "clean_facetrack_test_hr": 1.936
+    },
+    "ytdlp": {
+      "tool_available": true,
+      "player_client": [
+        "android"
+      ],
+      "used_cookies": false,
+      "sleep_interval_requests_sec": 1.5,
+      "checked_count": 30,
+      "full_check": false,
+      "status_counts": {
+        "available": 26,
+        "private": 2,
+        "deleted_or_unavailable": 1,
+        "other_error": 1
+      },
+      "available_pct": 86.67,
+      "loss_pct": 13.33,
+      "no_video_stream_count": 0,
+      "resolution_counts": {
+        "le_360p": 26
+      },
+      "max_res_le_360p_count": 26,
+      "max_res_le_360p_pct": 100.0,
+      "max_res_361p_to_719p_count": 0,
+      "max_res_361p_to_719p_pct": 0.0,
+      "max_res_ge_720p_count": 0,
+      "max_res_ge_720p_pct": 0.0,
+      "unknown_res_count": 0,
+      "fps_counts": {
+        "30.0": 16,
+        "25.0": 5,
+        "24.0": 5
+      },
+      "estimated_total_disk_gb": 14.44,
+      "sample_failures": [
+        {
+          "file_name": "lEyflHCnGEI",
+          "split": "train",
+          "status": "private",
+          "error": "\u001b[0;31mERROR:\u001b[0m [youtube] lEyflHCnGEI: Private video. If the owner of this video has granted you access, please sign in. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do"
+        },
+        {
+          "file_name": "Gw2X-ZNY5do",
+          "split": "train",
+          "status": "private",
+          "error": "\u001b[0;31mERROR:\u001b[0m [youtube] Gw2X-ZNY5do: Private video. If the owner of this video has granted you access, please sign in. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do"
+        },
+        {
+          "file_name": "Eviqk0AdzNs",
+          "split": "train",
+          "status": "deleted_or_unavailable",
+          "error": "\u001b[0;31mERROR:\u001b[0m [youtube] Eviqk0AdzNs: This video is no longer available because the YouTube account associated with this video has been terminated."
+        },
+        {
+          "file_name": "X0zSitKpylE",
+          "split": "train",
+          "status": "other_error",
+          "error": "\u001b[0;31mERROR:\u001b[0m [youtube] X0zSitKpylE: This video is unavailable"
+        }
+      ]
+    },
+    "usable_clean_vsr": {
+      "basis": "Ước lượng theo tỷ lệ tải thực tế yt-dlp (mẫu 30 video; train=84.0%, test=100.0%)",
+      "train_hr": 28.669,
+      "test_hr": 2.534,
+      "train_facetrack_hr": 26.856,
+      "test_facetrack_hr": 2.414
+    }
+  },
+  "generated_at_utc": "2026-11-28T16:28:02.628350+00:00",
+  "decision": {
+    "verdict": "KHÔNG KHẢ THI — CHUYỂN NGAY SANG LRS3 / LRS2",
+    "meets_30h_clean_train": false,
+    "meets_30h_facetrack_train": false,
+    "usable_clean_train_hr": 28.669,
+    "usable_clean_test_hr": 2.534,
+    "usable_clean_facetrack_train_hr": 26.856,
+    "usable_clean_facetrack_test_hr": 2.414,
+    "speaker_disjoint_train_test": true,
+    "need_youtube_download": true,
+    "youtube_loss_pct": 13.33,
+    "max_res_le_360p_pct": 100.0,
+    "max_res_ge_720p_pct": 0.0,
+    "no_video_stream_count": 0,
+    "lip_roi_quality_risk": {
+      "level": "CAO",
+      "detail": "Có 100.0% video khả dụng bị giới hạn độ phân giải tối đa <=360p (do SABR), chỉ 0.0% đạt >=720p -> rủi ro cao làm mờ vùng miệng và giảm độ chính xác căn chỉnh facial landmarks khi crop lip ROI (88x88 / 96x96) trên cảnh quay toàn thân/nhiều người."
+    },
+    "clean_segment_retention_pct": 39.99,
+    "median_words_per_clean_segment": 7.0,
+    "mean_words_per_clean_segment": 9.556,
+    "reasons": [
+      "Thời lượng huấn luyện sạch khả dụng (28.67h) KHÔNG đạt ngưỡng tối thiểu 30.0h.",
+      "Rủi ro chất lượng lip ROI (CAO): 100.0% video bị giới hạn độ phân giải tối đa <=360p.",
+      "vmm_facetrack.zip chỉ chứa tọa độ/metadata, không có video/ảnh cắt sẵn -> phải tự tải video YouTube.",
+      "Tỷ lệ segment sạch dùng được cho VSR đơn người nói thấp (44,390/111,015 = 40.0%); phần lớn bị off-screen, cắt cảnh giữa câu hoặc overlap."
+    ]
+  }
+}
