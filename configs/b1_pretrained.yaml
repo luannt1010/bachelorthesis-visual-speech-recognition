@@ -1,0 +1,8 @@
+checkpoint_path: checkpoints/base_lrs3_30h.pt
+avhubert_user_dir: av_hubert/avhubert
+device: "cuda:0"
+generation:
+  beam: 5
+  max_len_a: 1.0
+  max_len_b: 0
+  lenpen: 1.0
