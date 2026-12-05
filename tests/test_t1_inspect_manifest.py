@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
+import yaml
 
 from scripts import (
     aggregate_benchmark,
@@ -585,6 +586,40 @@ class TestT1InspectAndManifest(unittest.TestCase):
         self.assertEqual(spk_train & spk_val, set())
         self.assertEqual(spk_train & spk_test, set())
         self.assertEqual(spk_val & spk_test, set())
+
+        # Kiểm tra vocab.json bao phủ 100% ký tự của train_30h và val (gồm chữ 'ỵ').
+        vocab_path = manifests_dir / "vocab.json"
+        self.assertTrue(vocab_path.is_file())
+        tok = CharTokenizer.load(vocab_path)
+        self.assertIn("ỵ", tok.token_to_id)
+        for split_name in ("train_30h.tsv", "val.tsv"):
+            for row in by_name[split_name].values():
+                self.assertNotIn(tok.unk_id, tok.encode(row["transcript"]))
+
+    def test_data_configs_and_protocol_paths_are_consistent(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        for cfg_path in sorted((repo_root / "configs" / "data").glob("*.yaml")):
+            raw_text = cfg_path.read_text(encoding="utf-8")
+            self.assertNotIn("file:///", raw_text)
+            self.assertNotIn("experiments/manifests", raw_text)
+            cfg = yaml.safe_load(raw_text)
+            prep = cfg["preprocessing"]
+            self.assertIs(prep["grayscale"], True)
+            self.assertIs(prep["strip_audio"], True)
+            self.assertEqual(prep["input_modality"], "visual_only")
+            paths = cfg["paths"]
+            self.assertTrue(paths["manifest_dir"].startswith("data/manifests"))
+            self.assertTrue(paths["roi_cache_dir"].startswith("data/processed/roi/"))
+            for key, val in paths.items():
+                if key.endswith("_manifest"):
+                    self.assertTrue(val.startswith(paths["manifest_dir"]))
+            if "vocab_path" in paths:
+                self.assertEqual(paths["vocab_path"], "data/manifests/vocab.json")
+
+        protocol_text = (repo_root / "experiments" / "data_protocol.md").read_text(encoding="utf-8")
+        self.assertNotIn("file:///", protocol_text)
+        self.assertNotIn("experiments/manifests/", protocol_text)
+        self.assertNotIn("audit_voxmm_feasibility.py", protocol_text)
 
 
 if __name__ == "__main__":

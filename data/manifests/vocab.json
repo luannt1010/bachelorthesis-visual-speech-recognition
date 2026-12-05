@@ -1,7 +1,7 @@
 {
   "tokenizer_type": "char",
   "version": 1,
-  "vocab_size": 93,
+  "vocab_size": 94,
   "lowercase": false,
   "collapse_whitespace": false,
   "special_tokens": {
@@ -102,6 +102,7 @@
     "ữ",
     "ự",
     "ỳ",
+    "ỵ",
     "ỷ",
     "ỹ"
   ],
@@ -197,7 +198,8 @@
     "ữ": 88,
     "ự": 89,
     "ỳ": 90,
-    "ỷ": 91,
-    "ỹ": 92
+    "ỵ": 91,
+    "ỷ": 92,
+    "ỹ": 93
   }
 }

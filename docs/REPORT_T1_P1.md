@@ -41,8 +41,8 @@ Vì `/data/raw/`, `/data/processed/` và `/runs/` được cấu hình trong `.g
 python scripts/inspect_data.py --dataset vicocktail --raw-dir D:\LEARNING\THESIS\vsr-vn\data\raw\vicocktail --out-csv data/manifests/error_list.csv
 python scripts/build_manifest.py --dataset vicocktail --raw-dir D:\LEARNING\THESIS\vsr-vn\data\raw\vicocktail --out-dir data/manifests --hours 1 5 10 30 --seed 42
 
-# 2. (TV1) Sinh vocab.json từ tập train (dùng chung cho B0-G / B0-L)
-python -m src.data.tokenizer --manifest data/manifests/train_10h.tsv --out data/manifests/vocab.json --split train
+# 2. (TV1) Sinh vocab.json từ tập train đầy đủ (dùng chung cho B0-G / B0-L, vocab_size=94)
+python -m src.data.tokenizer --manifest data/manifests/train_30h.tsv --out data/manifests/vocab.json --split train
 
 # 3. (TV1) Trích xuất gói ROI .npy (ví dụ overfit_16, 1h, 5h, val, test) + đồng bộ num_frames + Visual QA
 python scripts/extract_roi.py `

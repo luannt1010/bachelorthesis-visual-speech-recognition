@@ -188,6 +188,7 @@ def run_extraction(
     repo_root: Path = REPO_ROOT,
     raw_root: Path | None = None,
     precropped_lip_roi: bool | None = None,
+    mode: str | None = None,
     target_fps: float = DEFAULT_TARGET_FPS,
     roi_size: tuple[int, int] = DEFAULT_ROI_SIZE,
     detector: str = "auto",
@@ -228,7 +229,8 @@ def run_extraction(
                 }
 
     extracted_frames_by_roi: dict[str, int] = {}
-    missing_ratios_by_roi: dict[str, float] = {}
+    missing_ratios_by_roi: dict[str, float | None] = {}
+    resolved_modes: set[bool] = set()
     num_extracted = 0
     num_skipped = 0
     num_failed = 0
@@ -238,18 +240,19 @@ def run_extraction(
     if not qa_only:
         with profile_phase("cpu") as prof_stats, TarMemberArchive() as tar_archive:
             for roi_rel, job in unique_jobs.items():
+                use_precropped = _resolve_precropped_mode(
+                    job["video_path"], roi_rel, precropped_lip_roi
+                )
+                resolved_modes.add(use_precropped)
                 roi_abs: Path = job["roi_abs_path"]
                 if skip_existing:
                     existing_t = _read_valid_existing_roi_frames(roi_abs, expected_hw=roi_size)
                     if existing_t is not None:
                         num_skipped += 1
                         extracted_frames_by_roi[roi_rel] = existing_t
-                        missing_ratios_by_roi[roi_rel] = 0.0
+                        missing_ratios_by_roi[roi_rel] = None
                         continue
 
-                use_precropped = _resolve_precropped_mode(
-                    job["video_path"], roi_rel, precropped_lip_roi
-                )
                 try:
                     tar_ref = parse_tar_video_ref(job["video_path"])
                     if tar_ref is not None:
@@ -284,10 +287,13 @@ def run_extraction(
         preprocess_sec = float(prof_stats["elapsed_sec"])
     else:
         for roi_rel, job in unique_jobs.items():
+            resolved_modes.add(
+                _resolve_precropped_mode(job["video_path"], roi_rel, precropped_lip_roi)
+            )
             existing_t = _read_valid_existing_roi_frames(job["roi_abs_path"], expected_hw=roi_size)
             if existing_t is not None:
                 extracted_frames_by_roi[roi_rel] = existing_t
-                missing_ratios_by_roi[roi_rel] = 0.0
+                missing_ratios_by_roi[roi_rel] = None
                 num_skipped += 1
 
     updated_manifests: list[str] = []
@@ -306,14 +312,29 @@ def run_extraction(
         )
 
     total_frames = sum(extracted_frames_by_roi.values())
+    measured_missing = [val for val in missing_ratios_by_roi.values() if val is not None]
     mean_missing = (
-        round(sum(missing_ratios_by_roi.values()) / len(missing_ratios_by_roi), 6)
-        if missing_ratios_by_roi
-        else 0.0
+        round(sum(measured_missing) / len(measured_missing), 6) if measured_missing else None
     )
-    max_missing = (
-        round(max(missing_ratios_by_roi.values()), 6) if missing_ratios_by_roi else 0.0
-    )
+    max_missing = round(max(measured_missing), 6) if measured_missing else None
+
+    if mode is not None:
+        mode_label = mode
+    elif precropped_lip_roi is True:
+        mode_label = "precropped"
+    elif precropped_lip_roi is False:
+        mode_label = "face_crop"
+    else:
+        mode_label = "auto"
+
+    if precropped_lip_roi is not None:
+        resolved_precropped: bool | str = bool(precropped_lip_roi)
+    elif resolved_modes == {True}:
+        resolved_precropped = True
+    elif resolved_modes == {False}:
+        resolved_precropped = False
+    else:
+        resolved_precropped = "auto"
 
     stats_payload: dict[str, Any] = {
         "preprocess_sec": round(preprocess_sec, 4),
@@ -325,7 +346,8 @@ def run_extraction(
         "total_hours": round(total_frames / float(target_fps) / 3600.0, 4),
         "mean_missing_face_ratio": mean_missing,
         "max_missing_face_ratio": max_missing,
-        "precropped_lip_roi": precropped_lip_roi,
+        "mode": mode_label,
+        "precropped_lip_roi": resolved_precropped,
         "target_fps": float(target_fps),
         "roi_size": [int(roi_size[0]), int(roi_size[1])],
         "dtype": "uint8",
@@ -352,7 +374,7 @@ def run_extraction(
                 "id": job["id"],
                 "roi_path": roi_rel,
                 "roi_abs_path": job["roi_abs_path"],
-                "missing_face_ratio": missing_ratios_by_roi.get(roi_rel, 0.0),
+                "missing_face_ratio": missing_ratios_by_roi.get(roi_rel),
             }
             for roi_rel, job in unique_jobs.items()
             if job["roi_abs_path"].is_file()
@@ -433,13 +455,20 @@ def main(argv: Iterable[str] | None = None) -> int:
     prep_cfg = cfg.get("preprocessing", {}) if isinstance(cfg.get("preprocessing"), dict) else {}
 
     precropped_mode: bool | None = args.precropped_flag
-    if precropped_mode is None:
-        if args.mode == "precropped":
-            precropped_mode = True
-        elif args.mode == "face_crop":
-            precropped_mode = False
-        elif "precropped_lip_roi" in prep_cfg:
-            precropped_mode = bool(prep_cfg["precropped_lip_roi"])
+    mode_label = args.mode
+    if precropped_mode is True:
+        mode_label = "precropped"
+    elif precropped_mode is False:
+        mode_label = "face_crop"
+    elif args.mode == "precropped":
+        precropped_mode = True
+        mode_label = "precropped"
+    elif args.mode == "face_crop":
+        precropped_mode = False
+        mode_label = "face_crop"
+    elif "precropped_lip_roi" in prep_cfg:
+        precropped_mode = bool(prep_cfg["precropped_lip_roi"])
+        mode_label = "precropped" if precropped_mode else "face_crop"
 
     target_fps = float(
         args.target_fps
@@ -510,6 +539,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         repo_root=repo_root,
         raw_root=args.raw_root.resolve() if args.raw_root is not None else None,
         precropped_lip_roi=precropped_mode,
+        mode=mode_label,
         target_fps=target_fps,
         roi_size=roi_size,
         detector=args.detector,
@@ -524,6 +554,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         seed=args.seed,
     )
 
+    missing_str = (
+        "N/A"
+        if stats["mean_missing_face_ratio"] is None
+        else f"{stats['mean_missing_face_ratio']:.4f}"
+    )
     print("=" * 72)
     print(
         f"[ExtractROI] unique={stats['num_clips_unique']} | extracted={stats['num_clips_extracted']} "
@@ -532,7 +567,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     print(
         f"- Tổng khung hình: {stats['total_frames']:,} ({stats['total_hours']:.3f}h @ {target_fps:.1f} FPS) "
-        f"| mean_missing_face_ratio={stats['mean_missing_face_ratio']:.4f}"
+        f"| mode={stats['mode']} | precropped_lip_roi={stats['precropped_lip_roi']} "
+        f"| mean_missing_face_ratio={missing_str}"
     )
     if stats["updated_manifests"]:
         print(f"- Đã đồng bộ manifest: {len(stats['updated_manifests'])} tệp")

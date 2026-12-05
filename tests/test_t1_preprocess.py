@@ -271,11 +271,17 @@ class TestT1PreprocessAndExtractROI(unittest.TestCase):
             self.assertGreaterEqual(summary["preprocess_sec"], 0.0)
             self.assertTrue(summary["strip_audio"])
             self.assertEqual(summary["input_modality"], "visual_only")
+            self.assertEqual(summary["mode"], "auto")
+            self.assertIs(summary["precropped_lip_roi"], True)
 
             stats_disk = json.loads(stats_path.read_text(encoding="utf-8"))
             self.assertEqual(stats_disk["num_clips_extracted"], 4)
+            self.assertEqual(stats_disk["mode"], "auto")
+            self.assertIs(stats_disk["precropped_lip_roi"], True)
 
-            # Kiểm tra --skip-existing bỏ qua 4 clip đã trích ở lượt chạy thứ 2.
+            # Kiểm tra --skip-existing bỏ qua 4 clip đã trích ở lượt chạy thứ 2:
+            # không đo detector mới nên missing_face_ratio phải là None (không gán cứng 0.0).
+            qa_skip_dir = repo_root / "data" / "processed" / "roi" / "qa_skip"
             with patch.dict(sys.modules, {"cv2": None}):
                 summary_skip = extract_roi.run_extraction(
                     [manifest_path],
@@ -284,9 +290,34 @@ class TestT1PreprocessAndExtractROI(unittest.TestCase):
                     skip_existing=True,
                     update_manifest_frames=True,
                     stats_out=stats_path,
+                    qa_out=qa_skip_dir,
+                    qa_samples=4,
                 )
             self.assertEqual(summary_skip["num_clips_extracted"], 0)
             self.assertEqual(summary_skip["num_clips_skipped"], 4)
+            self.assertIsNone(summary_skip["mean_missing_face_ratio"])
+            self.assertIsNone(summary_skip["max_missing_face_ratio"])
+            self.assertEqual(summary_skip["mode"], "auto")
+            self.assertIs(summary_skip["precropped_lip_roi"], True)
+
+            qa_skip_data = json.loads((qa_skip_dir / "qa_summary.json").read_text(encoding="utf-8"))
+            self.assertIsNone(qa_skip_data["mean_missing_face_ratio"])
+            self.assertIsNone(qa_skip_data["max_missing_face_ratio"])
+            self.assertTrue(all(s["missing_face_ratio"] is None for s in qa_skip_data["samples"]))
+
+            # Kiểm tra --qa-only cũng trả missing_face_ratio = None.
+            qa_only_dir = repo_root / "data" / "processed" / "roi" / "qa_only"
+            with patch.dict(sys.modules, {"cv2": None}):
+                summary_qa_only = extract_roi.run_extraction(
+                    [manifest_path],
+                    repo_root=repo_root,
+                    qa_only=True,
+                    stats_out=stats_path,
+                    qa_out=qa_only_dir,
+                    qa_samples=2,
+                )
+            self.assertIsNone(summary_qa_only["mean_missing_face_ratio"])
+            self.assertIsNone(summary_qa_only["max_missing_face_ratio"])
 
             # Kiểm tra Visual QA contact sheet PNG hợp lệ (chữ ký PNG) & qa_summary.json.
             sheet_file = qa_dir / "qa_contact_sheet.png"
@@ -396,6 +427,9 @@ class TestT1PreprocessAndExtractROI(unittest.TestCase):
 
             self.assertEqual(len(res["updated_manifests"]), 3)
             self.assertEqual(len(res["updated_summaries"]), 1)
+            self.assertIsNone(res["mean_missing_face_ratio"])
+            self.assertEqual(res["mode"], "auto")
+            self.assertIs(res["precropped_lip_roi"], True)
 
             for path, expected_len in ((p_5h, 2), (p_10h, 4), (p_30h, 6)):
                 with path.open("r", encoding="utf-8", newline="") as f:

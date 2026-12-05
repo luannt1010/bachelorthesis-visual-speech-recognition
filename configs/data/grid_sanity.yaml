@@ -22,11 +22,11 @@ text_normalization:
 
 paths:
   raw_dir: data/raw/grid
-  roi_cache_dir: data/processed/grid/roi_96x96
-  manifest_dir: experiments/manifests/grid
-  train_manifest: experiments/manifests/grid/train_10h.tsv
-  val_manifest: experiments/manifests/grid/val.tsv
-  test_manifest: experiments/manifests/grid/test.tsv
+  roi_cache_dir: data/processed/roi/grid
+  manifest_dir: data/manifests/grid
+  train_manifest: data/manifests/grid/train_10h.tsv
+  val_manifest: data/manifests/grid/val.tsv
+  test_manifest: data/manifests/grid/test.tsv
 
 preprocessing:
   precropped_lip_roi: false       # Must run full face detection + landmark alignment + mouth ROI crop
@@ -38,7 +38,7 @@ preprocessing:
   target_fps: 25.0
   strip_audio: true
   input_modality: visual_only
-  grayscale: false
+  grayscale: true
   face_detector: mediapipe
   max_missing_face_ratio: 0.10
   min_duration_sec: 0.5

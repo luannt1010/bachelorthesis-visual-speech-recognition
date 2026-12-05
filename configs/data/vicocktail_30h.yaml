@@ -26,11 +26,12 @@ text_normalization:
 
 paths:
   raw_dir: data/raw/vicocktail
-  roi_cache_dir: data/processed/vicocktail/roi_96x96
-  manifest_dir: experiments/manifests/vicocktail
-  train_manifest: experiments/manifests/vicocktail/train_30h.tsv
-  val_manifest: experiments/manifests/vicocktail/val.tsv
-  test_manifest: experiments/manifests/vicocktail/test.tsv
+  roi_cache_dir: data/processed/roi/vicocktail
+  manifest_dir: data/manifests
+  train_manifest: data/manifests/train_30h.tsv
+  val_manifest: data/manifests/val.tsv
+  test_manifest: data/manifests/test.tsv
+  vocab_path: data/manifests/vocab.json
 
 preprocessing:
   precropped_lip_roi: true
@@ -42,6 +43,6 @@ preprocessing:
   target_fps: 25.0
   strip_audio: true
   input_modality: visual_only
-  grayscale: false
+  grayscale: true
   min_duration_sec: 0.4
   max_duration_sec: 25.0

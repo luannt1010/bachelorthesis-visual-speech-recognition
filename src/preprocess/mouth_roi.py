@@ -831,8 +831,10 @@ def build_visual_qa_contact_sheet(
         frame_maxs = roi.max(axis=(1, 2))
         black_ratio = float(np.mean((frame_means < 5.0) | (frame_maxs < 10)))
         white_ratio = float(np.mean((frame_means > 250.0) | (frame_mins > 245)))
-        miss_ratio = float(item.get("missing_face_ratio", 0.0))
-        missing_ratios.append(miss_ratio)
+        raw_miss = item.get("missing_face_ratio")
+        miss_ratio: float | None = None if raw_miss is None else float(raw_miss)
+        if miss_ratio is not None:
+            missing_ratios.append(miss_ratio)
 
         row_idx = idx // cols
         col_idx = idx % cols
@@ -860,7 +862,11 @@ def build_visual_qa_contact_sheet(
             y0 = y_base + header_h
             canvas[y0 : y0 + tile_h, x0 : x0 + tile_w] = patch_rgb
 
-        is_flagged = black_ratio > 0.2 or white_ratio > 0.2 or miss_ratio > 0.25
+        is_flagged = (
+            black_ratio > 0.2
+            or white_ratio > 0.2
+            or (miss_ratio is not None and miss_ratio > 0.25)
+        )
         entry_stat = {
             "id": clip_label,
             "roi_path": str(item.get("roi_path", roi_file.as_posix())),
@@ -871,7 +877,7 @@ def build_visual_qa_contact_sheet(
             "mean_val": round(float(roi.mean()), 2),
             "black_frame_ratio": round(black_ratio, 4),
             "white_frame_ratio": round(white_ratio, 4),
-            "missing_face_ratio": round(miss_ratio, 4),
+            "missing_face_ratio": None if miss_ratio is None else round(miss_ratio, 4),
             "flagged": is_flagged,
         }
         sample_stats.append(entry_stat)
@@ -894,8 +900,8 @@ def build_visual_qa_contact_sheet(
         "max_pixel": max(s["max_val"] for s in sample_stats),
         "black_frame_clips": sum(1 for s in sample_stats if s["black_frame_ratio"] > 0.2),
         "white_frame_clips": sum(1 for s in sample_stats if s["white_frame_ratio"] > 0.2),
-        "mean_missing_face_ratio": round(float(np.mean(missing_ratios)), 6),
-        "max_missing_face_ratio": round(float(max(missing_ratios)), 6),
+        "mean_missing_face_ratio": round(float(np.mean(missing_ratios)), 6) if missing_ratios else None,
+        "max_missing_face_ratio": round(float(max(missing_ratios)), 6) if missing_ratios else None,
         "flagged_count": len(flagged_clips),
         "flagged_clips": flagged_clips,
         "samples": sample_stats,
