@@ -11,12 +11,14 @@ Mọi module trong tệp này thuần thư viện chuẩn Python để chạy 10
 
 from __future__ import annotations
 
+import csv
+import json
 import math
 import re
 import tarfile
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -660,3 +662,333 @@ def scan_lrs3_records(
             )
 
     return records
+
+
+def read_manifest_tsv(manifest_path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """Đọc tệp manifest `.tsv` 8 cột và kiểm tra đủ cột bắt buộc."""
+    with manifest_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        fieldnames = list(reader.fieldnames or ())
+        missing = [col for col in MANIFEST_COLUMNS if col not in fieldnames]
+        if missing:
+            raise ValueError(f"{manifest_path}: missing required columns {missing}")
+        rows = [dict(row) for row in reader]
+    return fieldnames, rows
+
+
+def write_manifest_tsv_rows(
+    manifest_path: Path,
+    fieldnames: Sequence[str],
+    rows: Sequence[Mapping[str, Any]],
+) -> Path:
+    """Ghi nguyên tử tệp `.tsv` chuẩn UTF-8, xuống dòng LF `\\n`."""
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    tmp_path.replace(manifest_path)
+    return manifest_path
+
+
+def _is_8col_manifest_tsv(path: Path) -> bool:
+    if not path.is_file() or path.suffix.lower() != ".tsv":
+        return False
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle, delimiter="\t")
+            header = next(reader, [])
+    except OSError:
+        return False
+    return all(col in header for col in MANIFEST_COLUMNS)
+
+
+def discover_manifest_files(
+    paths: Sequence[Path | str],
+    *,
+    include_siblings: bool = True,
+) -> list[Path]:
+    """Chuẩn hóa danh sách tệp `.tsv` 8 cột và tự động gom các tệp anh em cùng thư mục."""
+    ordered: list[Path] = []
+    seen: set[Path] = set()
+    parent_dirs: list[Path] = []
+
+    for raw in paths:
+        p = Path(raw).resolve()
+        if p.is_dir():
+            if p not in parent_dirs:
+                parent_dirs.append(p)
+            continue
+        if p not in seen:
+            seen.add(p)
+            ordered.append(p)
+        if include_siblings and p.parent not in parent_dirs:
+            parent_dirs.append(p.parent)
+
+    for folder in parent_dirs:
+        if not folder.is_dir():
+            continue
+        for candidate in sorted(folder.glob("*.tsv")):
+            resolved = candidate.resolve()
+            if resolved not in seen and _is_8col_manifest_tsv(resolved):
+                seen.add(resolved)
+                ordered.append(resolved)
+    return ordered
+
+
+def compute_manifest_split_stats(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Tính thống kê số mẫu, số speaker, tổng số khung hình và thời lượng của một manifest."""
+    total_sec = math.fsum(float(row["duration_sec"]) for row in rows)
+    total_frames = sum(int(row["num_frames"]) for row in rows)
+    return {
+        "num_samples": len(rows),
+        "num_speakers": len({str(row["speaker_id"]).strip() for row in rows}),
+        "total_frames": int(total_frames),
+        "duration_sec": round(total_sec, 2),
+        "duration_hr": round(total_sec / 3600.0, 4),
+    }
+
+
+def update_manifest_summary_file(
+    manifest_dir: Path,
+    manifest_files: Sequence[Path] | None = None,
+    *,
+    create_if_missing: bool = False,
+) -> Path | None:
+    """Cập nhật `manifest_summary.json` từ các tệp `.tsv` thực tế trong `manifest_dir`."""
+    summary_path = (manifest_dir / "manifest_summary.json").resolve()
+    if not summary_path.is_file() and not create_if_missing:
+        return None
+
+    payload: dict[str, Any] = {}
+    if summary_path.is_file():
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            payload = {}
+
+    if manifest_files is None:
+        tsv_files = [
+            p.resolve()
+            for p in sorted(manifest_dir.glob("*.tsv"))
+            if _is_8col_manifest_tsv(p)
+        ]
+    else:
+        tsv_files = [
+            Path(p).resolve()
+            for p in manifest_files
+            if Path(p).resolve().parent == manifest_dir.resolve() and _is_8col_manifest_tsv(Path(p))
+        ]
+
+    by_stem = {p.stem: p for p in tsv_files}
+    existing_splits = payload.get("splits") if isinstance(payload.get("splits"), dict) else {}
+    ordered_names = list(existing_splits.keys()) + [
+        stem for stem in by_stem if stem not in existing_splits
+    ]
+
+    new_splits: dict[str, Any] = {}
+    new_files: dict[str, str] = {}
+    for name in ordered_names:
+        tsv_path = by_stem.get(name) or (manifest_dir / f"{name}.tsv").resolve()
+        if not _is_8col_manifest_tsv(tsv_path):
+            continue
+        _, rows = read_manifest_tsv(tsv_path)
+        new_splits[name] = compute_manifest_split_stats(rows)
+        new_files[name] = tsv_path.name
+
+    payload["splits"] = new_splits
+    payload["files"] = new_files
+    tmp_path = summary_path.with_suffix(".tmp")
+    tmp_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    tmp_path.replace(summary_path)
+    return summary_path
+
+
+def validate_manifest_consistency(
+    manifest_paths: Sequence[Path | str],
+    *,
+    target_fps: float = DEFAULT_FPS,
+    duration_tol: float = 1e-3,
+    check_npy_shapes: bool = False,
+    check_summary: bool = False,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Kiểm tra nhất quán chéo `roi_path`, `num_frames`, `duration_sec`, `.npy` và `manifest_summary.json`."""
+    if not manifest_paths:
+        raise ValueError("At least one manifest path is required for consistency check")
+    if target_fps <= 0 or not math.isfinite(target_fps):
+        raise ValueError(f"target_fps must be finite and positive, got {target_fps}")
+
+    resolved_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+    for raw in manifest_paths:
+        resolved = Path(raw).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Manifest not found: {resolved}")
+        if resolved not in seen_paths:
+            seen_paths.add(resolved)
+            resolved_paths.append(resolved)
+
+    np_module = None
+    if check_npy_shapes:
+        import numpy as np_module  # local import keeps sources.py stdlib-only unless requested
+
+    seen_by_roi: dict[str, list[tuple[str, tuple[int, str, str, str, str, str]]]] = defaultdict(list)
+    checked_npy_shapes: dict[str, int] = {}
+    rows_by_manifest: dict[Path, list[dict[str, str]]] = {}
+
+    for m_path in resolved_paths:
+        _, rows = read_manifest_tsv(m_path)
+        if not rows:
+            raise ValueError(f"{m_path}: manifest is empty")
+        rows_by_manifest[m_path] = rows
+
+        for row in rows:
+            clip_id = (row.get("id") or "").strip()
+            if not is_valid_clip_id(clip_id):
+                raise ValueError(f"{m_path}: invalid clip id {row.get('id')!r}")
+
+            split = (row.get("split") or "").strip()
+            if split not in VALID_SPLITS:
+                raise ValueError(f"{m_path}: invalid split {split!r} for {clip_id!r}")
+
+            video_path = (row.get("video_path") or "").strip()
+            roi_path = (row.get("roi_path") or "").strip()
+            validate_relative_posix_path(video_path, allow_tar_member=True)
+            validate_relative_posix_path(roi_path, allow_tar_member=False)
+
+            try:
+                num_frames = int(row["num_frames"])
+                duration_sec = float(row["duration_sec"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"{m_path}: invalid num_frames/duration_sec for {clip_id!r}"
+                ) from exc
+
+            if num_frames <= 0 or not math.isfinite(duration_sec) or duration_sec <= 0.0:
+                raise ValueError(
+                    f"{m_path}: num_frames ({num_frames}) and duration_sec ({duration_sec}) must be > 0"
+                )
+
+            expected_dur = num_frames / float(target_fps)
+            if abs(duration_sec - expected_dur) > duration_tol:
+                raise ValueError(
+                    f"{m_path}: duration_sec={duration_sec:.4f} does not match "
+                    f"num_frames/fps={expected_dur:.4f} for {roi_path!r}"
+                )
+
+            transcript = row.get("transcript") or ""
+            if (
+                not transcript
+                or any(ch in transcript for ch in "\t\r\n")
+                or not unicodedata.is_normalized("NFC", transcript)
+            ):
+                raise ValueError(
+                    f"{m_path}: transcript must be non-empty single-line NFC for {clip_id!r}"
+                )
+
+            speaker_id = (row.get("speaker_id") or "").strip()
+            if not speaker_id:
+                raise ValueError(f"{m_path}: missing speaker_id for {clip_id!r}")
+
+            if check_npy_shapes and np_module is not None:
+                if roi_path not in checked_npy_shapes:
+                    roi_abs = (repo_root / roi_path).resolve()
+                    if roi_abs.is_file():
+                        arr = np_module.load(roi_abs, mmap_mode="r", allow_pickle=False)
+                        if arr.ndim != 3 or arr.dtype != np_module.uint8 or arr.shape[0] <= 0:
+                            raise ValueError(
+                                f"{roi_abs}: invalid ROI shape={arr.shape} dtype={arr.dtype}"
+                            )
+                        checked_npy_shapes[roi_path] = int(arr.shape[0])
+                if roi_path in checked_npy_shapes and checked_npy_shapes[roi_path] != num_frames:
+                    raise ValueError(
+                        f"{m_path}: num_frames={num_frames} mismatches .npy shape[0]="
+                        f"{checked_npy_shapes[roi_path]} for {roi_path!r}"
+                    )
+
+            meta_sig = (
+                num_frames,
+                f"{duration_sec:.4f}",
+                speaker_id,
+                transcript,
+                split,
+                clip_id,
+            )
+            seen_by_roi[roi_path].append((m_path.name, meta_sig))
+
+    conflicts: list[str] = []
+    for roi_path, entries in seen_by_roi.items():
+        if len({meta for _, meta in entries}) > 1:
+            detail = ", ".join(
+                f"{fname}(frames={meta[0]}, dur={meta[1]}, spk={meta[2]}, split={meta[4]})"
+                for fname, meta in entries
+            )
+            conflicts.append(f"{roi_path}: {detail}")
+
+    if conflicts:
+        preview = "\n  - ".join(conflicts[:20])
+        suffix = f"\n  ... (+{len(conflicts) - 20} more)" if len(conflicts) > 20 else ""
+        raise ValueError(
+            f"Found {len(conflicts)} cross-manifest roi_path inconsistencies:\n  - {preview}{suffix}"
+        )
+
+    if check_summary:
+        checked_dirs: set[Path] = set()
+        for m_path in resolved_paths:
+            m_dir = m_path.parent
+            if m_dir in checked_dirs:
+                continue
+            checked_dirs.add(m_dir)
+            summary_path = m_dir / "manifest_summary.json"
+            if not summary_path.is_file():
+                continue
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            splits_summary = summary.get("splits")
+            if splits_summary is None:
+                raise ValueError(f"{summary_path}: missing 'splits' dictionary")
+            if not isinstance(splits_summary, dict):
+                raise TypeError(f"{summary_path}: expected 'splits' to be a dict")
+
+            for p in resolved_paths:
+                if p.parent != m_dir:
+                    continue
+                if p.stem not in splits_summary:
+                    raise ValueError(f"{summary_path}: missing split entry {p.stem!r}")
+                expected = compute_manifest_split_stats(rows_by_manifest[p])
+                actual = splits_summary[p.stem]
+                if actual.get("num_samples") != expected["num_samples"]:
+                    raise ValueError(
+                        f"{summary_path} [{p.stem}]: num_samples={actual.get('num_samples')} "
+                        f"!= {expected['num_samples']}"
+                    )
+                if actual.get("num_speakers") != expected["num_speakers"]:
+                    raise ValueError(
+                        f"{summary_path} [{p.stem}]: num_speakers={actual.get('num_speakers')} "
+                        f"!= {expected['num_speakers']}"
+                    )
+                if "total_frames" in actual and actual["total_frames"] != expected["total_frames"]:
+                    raise ValueError(
+                        f"{summary_path} [{p.stem}]: total_frames={actual['total_frames']} "
+                        f"!= {expected['total_frames']}"
+                    )
+                if abs(float(actual.get("duration_sec", -1.0)) - expected["duration_sec"]) > 0.02:
+                    raise ValueError(
+                        f"{summary_path} [{p.stem}]: duration_sec={actual.get('duration_sec')} "
+                        f"!= {expected['duration_sec']}"
+                    )
+                if abs(float(actual.get("duration_hr", -1.0)) - expected["duration_hr"]) > 1e-4:
+                    raise ValueError(
+                        f"{summary_path} [{p.stem}]: duration_hr={actual.get('duration_hr')} "
+                        f"!= {expected['duration_hr']}"
+                    )
+
+    return {
+        "num_manifests": len(resolved_paths),
+        "num_unique_roi_paths": len(seen_by_roi),
+        "checked_npy_files": len(checked_npy_shapes),
+        "status": "ok",
+    }

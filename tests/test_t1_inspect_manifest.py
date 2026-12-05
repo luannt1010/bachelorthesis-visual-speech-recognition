@@ -19,6 +19,7 @@ from scripts import (
     prepare_option_a_data,
 )
 from src.data.dataset import MANIFEST_COLUMNS, VSRDataset, collate_fn
+from src.data.sources import validate_manifest_consistency
 from src.data.tokenizer import CharTokenizer
 
 
@@ -536,6 +537,54 @@ class TestT1InspectAndManifest(unittest.TestCase):
             self.assertTrue((grid_out / "overfit_16.tsv").is_file())
             self.assertTrue((grid_out / "val.tsv").is_file())
             self.assertTrue((grid_out / "test.tsv").is_file())
+
+    def test_committed_repo_manifests_are_globally_consistent(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        manifests_dir = repo_root / "data" / "manifests"
+        manifest_names = [
+            "overfit_16.tsv",
+            "train_1h.tsv",
+            "train_5h.tsv",
+            "train_10h.tsv",
+            "train_30h.tsv",
+            "val.tsv",
+            "test.tsv",
+        ]
+        manifest_paths = [manifests_dir / name for name in manifest_names]
+        for path in manifest_paths:
+            self.assertTrue(path.is_file(), f"Missing committed manifest: {path}")
+
+        report = validate_manifest_consistency(
+            manifest_paths,
+            target_fps=25.0,
+            check_npy_shapes=False,
+            check_summary=True,
+            repo_root=repo_root,
+        )
+        self.assertEqual(report["num_manifests"], len(manifest_paths))
+        self.assertEqual(report["status"], "ok")
+
+        def _load_by_id(path: Path) -> dict[str, dict[str, str]]:
+            with path.open("r", encoding="utf-8", newline="") as f:
+                return {row["id"]: row for row in csv.DictReader(f, delimiter="\t")}
+
+        by_name = {p.name: _load_by_id(p) for p in manifest_paths}
+        for smaller, larger in (
+            ("overfit_16.tsv", "train_1h.tsv"),
+            ("train_1h.tsv", "train_5h.tsv"),
+            ("train_5h.tsv", "train_10h.tsv"),
+            ("train_10h.tsv", "train_30h.tsv"),
+        ):
+            self.assertTrue(set(by_name[smaller]) < set(by_name[larger]))
+            for cid, row_small in by_name[smaller].items():
+                self.assertEqual(by_name[larger][cid], row_small)
+
+        spk_train = {r["speaker_id"] for r in by_name["train_30h.tsv"].values()}
+        spk_val = {r["speaker_id"] for r in by_name["val.tsv"].values()}
+        spk_test = {r["speaker_id"] for r in by_name["test.tsv"].values()}
+        self.assertEqual(spk_train & spk_val, set())
+        self.assertEqual(spk_train & spk_test, set())
+        self.assertEqual(spk_val & spk_test, set())
 
 
 if __name__ == "__main__":

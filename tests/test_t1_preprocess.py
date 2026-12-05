@@ -12,6 +12,7 @@ import numpy as np
 
 from scripts import extract_roi, finetune_b1
 from src.data.dataset import MANIFEST_COLUMNS, VSRDataset, collate_fn
+from src.data.sources import validate_manifest_consistency
 from src.data.tokenizer import CharTokenizer
 from src.preprocess.mouth_roi import (
     MouthDetection,
@@ -323,6 +324,104 @@ class TestT1PreprocessAndExtractROI(unittest.TestCase):
             self.assertEqual(batch["video_lens"].tolist(), [12, 12, 12, 12])
             b1_rows = finetune_b1._read_manifest(manifest_path, split="train", require_frames=True)
             self.assertTrue(all(r["num_frames"] == "12" for r in b1_rows))
+
+    def test_cross_manifest_sync_and_validate_manifest_consistency(self):
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo_root = tmp / "repo"
+            m_dir = repo_root / "data" / "manifests"
+            m_dir.mkdir(parents=True)
+
+            base_rows = [
+                {
+                    "id": f"spk1_{i:05d}_000000_1_-1.00",
+                    "video_path": f"data/raw/vicocktail/data/avvn-train-000000.tar::{i:010d}.video",
+                    "roi_path": f"data/processed/roi/vicocktail/train/spk1/spk1_{i:05d}_000000_1_-1.00.npy",
+                    "num_frames": "10",
+                    "duration_sec": "0.4000",
+                    "speaker_id": "spk1",
+                    "transcript": f"mẫu thử {i}",
+                    "split": "train",
+                }
+                for i in range(6)
+            ]
+
+            def _write_tsv(path: Path, subset: list[dict[str, str]]) -> None:
+                with path.open("w", encoding="utf-8", newline="") as f:
+                    writer = csv.DictWriter(
+                        f, fieldnames=MANIFEST_COLUMNS, delimiter="\t", lineterminator="\n"
+                    )
+                    writer.writeheader()
+                    writer.writerows(subset)
+
+            p_5h = m_dir / "train_5h.tsv"
+            p_10h = m_dir / "train_10h.tsv"
+            p_30h = m_dir / "train_30h.tsv"
+            _write_tsv(p_5h, base_rows[:2])
+            _write_tsv(p_10h, base_rows[:4])
+            _write_tsv(p_30h, base_rows[:6])
+
+            # Ghi summary cũ (chưa đồng bộ) để kiểm tra tự động cập nhật lại.
+            summary_path = m_dir / "manifest_summary.json"
+            summary_path.write_text(
+                json.dumps(
+                    {
+                        "dataset": "vicocktail",
+                        "splits": {
+                            "train_5h": {"num_samples": 2, "num_speakers": 1, "duration_sec": 0.8, "duration_hr": 0.0002},
+                            "train_10h": {"num_samples": 4, "num_speakers": 1, "duration_sec": 1.6, "duration_hr": 0.0004},
+                            "train_30h": {"num_samples": 6, "num_speakers": 1, "duration_sec": 2.4, "duration_hr": 0.0007},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Tạo file .npy thật cho 2 clip của train_5h với số frame thực tế là 15 (khác 10 trong manifest).
+            for row in base_rows[:2]:
+                roi_abs = repo_root / row["roi_path"]
+                roi_abs.parent.mkdir(parents=True, exist_ok=True)
+                np.save(roi_abs, np.zeros((15, 96, 96), dtype=np.uint8), allow_pickle=False)
+
+            # Chạy extract_roi chỉ truyền train_5h.tsv + --skip-existing + --update-manifest-frames:
+            # phải tự động đồng bộ luôn cả train_10h.tsv, train_30h.tsv và manifest_summary.json.
+            with patch.dict(sys.modules, {"cv2": None}):
+                res = extract_roi.run_extraction(
+                    [p_5h],
+                    repo_root=repo_root,
+                    skip_existing=True,
+                    update_manifest_frames=True,
+                    stats_out=tmp / "stats.json",
+                )
+
+            self.assertEqual(len(res["updated_manifests"]), 3)
+            self.assertEqual(len(res["updated_summaries"]), 1)
+
+            for path, expected_len in ((p_5h, 2), (p_10h, 4), (p_30h, 6)):
+                with path.open("r", encoding="utf-8", newline="") as f:
+                    loaded = list(csv.DictReader(f, delimiter="\t"))
+                self.assertEqual(len(loaded), expected_len)
+                for idx in range(2):
+                    self.assertEqual(loaded[idx]["num_frames"], "15")
+                    self.assertEqual(loaded[idx]["duration_sec"], "0.6000")
+
+            # Tổng mới của train_5h = 2 * 0.6 = 1.2s; train_10h = 2*0.6 + 2*0.4 = 2.0s; train_30h = 2*0.6 + 4*0.4 = 2.8s.
+            new_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(new_summary["splits"]["train_5h"]["duration_sec"], 1.2)
+            self.assertEqual(new_summary["splits"]["train_5h"]["total_frames"], 30)
+            self.assertEqual(new_summary["splits"]["train_10h"]["duration_sec"], 2.0)
+            self.assertEqual(new_summary["splits"]["train_10h"]["total_frames"], 50)
+            self.assertEqual(new_summary["splits"]["train_30h"]["duration_sec"], 2.8)
+            self.assertEqual(new_summary["splits"]["train_30h"]["total_frames"], 70)
+
+            # Kiểm tra validate_manifest_consistency phát hiện ngay nếu cố tình làm lệch 1 tệp.
+            bad_rows = [dict(r) for r in base_rows[:4]]
+            bad_rows[0]["num_frames"] = "14"
+            bad_rows[0]["duration_sec"] = "0.5600"
+            _write_tsv(p_10h, bad_rows)
+            with self.assertRaises(ValueError) as ctx:
+                validate_manifest_consistency([p_5h, p_10h, p_30h])
+            self.assertIn(base_rows[0]["roi_path"], str(ctx.exception))
 
 
 if __name__ == "__main__":

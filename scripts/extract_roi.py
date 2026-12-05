@@ -5,7 +5,8 @@ Tính năng chính:
   - Hỗ trợ `--raw-root` trỏ sang ổ đĩa chứa dữ liệu gốc (ví dụ `D:\\LEARNING\\THESIS\\vsr-vn\\data\\raw`)
     trong khi vẫn ghi `.npy` theo đúng `roi_path` tương đối trong repo hiện tại.
   - Hỗ trợ `--skip-existing` và `--update-manifest-frames` để đồng bộ `num_frames`, `duration_sec`
-    khớp tuyệt đối `roi.shape[0]` theo hợp đồng `VSRDataset` và `scripts/finetune_b1.py`.
+    khớp tuyệt đối `roi.shape[0]` trên toàn bộ các manifest anh em cùng thư mục (hoặc `--sync-manifests`)
+    và cập nhật `manifest_summary.json`, kèm `validate_manifest_consistency()` chống lệch metadata.
   - Dùng `src/utils/profiler.py` (`profile_phase`) đo riêng `preprocess_sec`, ghi `preprocess_stats.json`.
   - Tích hợp Visual QA (`--qa-samples 36 --qa-out <dir>`): xuất `qa_contact_sheet.png` + `qa_summary.json`.
 """
@@ -13,9 +14,8 @@ Tính năng chính:
 from __future__ import annotations
 
 import argparse
-import csv
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +27,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.data.sources import (
-    MANIFEST_COLUMNS,
     TarMemberArchive,
+    discover_manifest_files,
     parse_tar_video_ref,
+    read_manifest_tsv,
     resolve_raw_file_path,
+    update_manifest_summary_file,
+    validate_manifest_consistency,
+    write_manifest_tsv_rows,
 )
 from src.preprocess.mouth_roi import (
     DEFAULT_ROI_SIZE,
@@ -51,30 +55,6 @@ def _configure_utf8_stdout() -> None:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except (OSError, ValueError, AttributeError):
             return
-
-
-def _read_manifest_rows(manifest_path: Path) -> tuple[list[str], list[dict[str, str]]]:
-    with manifest_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        fieldnames = list(reader.fieldnames or ())
-        missing = [col for col in MANIFEST_COLUMNS if col not in fieldnames]
-        if missing:
-            raise ValueError(f"{manifest_path}: missing required columns {missing}")
-        rows = [dict(row) for row in reader]
-    return fieldnames, rows
-
-
-def _write_manifest_rows(
-    manifest_path: Path,
-    fieldnames: Sequence[str],
-    rows: Sequence[dict[str, str]],
-) -> None:
-    tmp_path = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
-    tmp_path.replace(manifest_path)
 
 
 def _save_npy_atomic(target: Path, arr: np.ndarray) -> None:
@@ -114,7 +94,7 @@ def _resolve_precropped_mode(
     return "vicocktail" in combined
 
 
-def _resolve_manifest_path(raw_path: Path, repo_root: Path) -> Path:
+def _resolve_repo_relative_path(raw_path: Path, repo_root: Path) -> Path:
     return raw_path.resolve() if raw_path.is_absolute() else (repo_root / raw_path).resolve()
 
 
@@ -123,6 +103,83 @@ def _resolve_output_roi_path(raw_roi_path: str, repo_root: Path) -> Path:
     if candidate.is_absolute():
         return candidate
     return (repo_root / candidate).resolve()
+
+
+def sync_manifests_from_rois(
+    manifest_paths: Sequence[Path],
+    *,
+    frames_by_roi: Mapping[str, int] | None = None,
+    repo_root: Path = REPO_ROOT,
+    target_fps: float = DEFAULT_TARGET_FPS,
+    roi_size: tuple[int, int] = DEFAULT_ROI_SIZE,
+    sync_siblings: bool = True,
+    extra_sync_manifests: Sequence[Path] = (),
+    verify_consistency: bool = True,
+) -> tuple[list[str], list[str], dict[str, Any] | None]:
+    """Đồng bộ `num_frames`, `duration_sec`, `manifest_summary.json` và kiểm tra nhất quán chéo."""
+    seed_paths = [
+        _resolve_repo_relative_path(p, repo_root)
+        for p in (*manifest_paths, *extra_sync_manifests)
+    ]
+    all_sync_paths = discover_manifest_files(seed_paths, include_siblings=sync_siblings)
+    if not all_sync_paths:
+        raise ValueError("No valid 8-column .tsv manifests found to synchronize")
+
+    known_frames: dict[str, int] = dict(frames_by_roi or {})
+    parsed_manifests: list[tuple[Path, list[str], list[dict[str, str]]]] = []
+    for m_path in all_sync_paths:
+        fieldnames, rows = read_manifest_tsv(m_path)
+        parsed_manifests.append((m_path, fieldnames, rows))
+        for row in rows:
+            roi_rel = row["roi_path"].strip()
+            if roi_rel not in known_frames:
+                existing_t = _read_valid_existing_roi_frames(
+                    _resolve_output_roi_path(roi_rel, repo_root),
+                    expected_hw=roi_size,
+                )
+                if existing_t is not None:
+                    known_frames[roi_rel] = existing_t
+
+    updated_manifests: list[str] = []
+    if known_frames:
+        for m_path, fieldnames, rows in parsed_manifests:
+            changed = False
+            for row in rows:
+                roi_rel = row["roi_path"].strip()
+                if roi_rel not in known_frames:
+                    continue
+                actual_t = known_frames[roi_rel]
+                actual_dur = f"{round(actual_t / float(target_fps), 4):.4f}"
+                if row["num_frames"] != str(actual_t) or row["duration_sec"] != actual_dur:
+                    row["num_frames"] = str(actual_t)
+                    row["duration_sec"] = actual_dur
+                    changed = True
+            if changed:
+                write_manifest_tsv_rows(m_path, fieldnames, rows)
+                updated_manifests.append(m_path.as_posix())
+
+    updated_summaries: list[str] = []
+    seen_dirs: set[Path] = set()
+    for m_path in all_sync_paths:
+        m_dir = m_path.parent
+        if m_dir in seen_dirs:
+            continue
+        seen_dirs.add(m_dir)
+        summary_path = update_manifest_summary_file(m_dir)
+        if summary_path is not None:
+            updated_summaries.append(summary_path.as_posix())
+
+    consistency_report: dict[str, Any] | None = None
+    if verify_consistency:
+        consistency_report = validate_manifest_consistency(
+            all_sync_paths,
+            target_fps=target_fps,
+            check_npy_shapes=True,
+            check_summary=True,
+            repo_root=repo_root,
+        )
+
+    return updated_manifests, updated_summaries, consistency_report
 
 
 def run_extraction(
@@ -136,6 +193,8 @@ def run_extraction(
     detector: str = "auto",
     skip_existing: bool = False,
     update_manifest_frames: bool = False,
+    sync_manifests: Sequence[Path] = (),
+    sync_siblings: bool = True,
     stats_out: Path | None = None,
     qa_out: Path | None = None,
     qa_samples: int = 36,
@@ -147,16 +206,16 @@ def run_extraction(
     if not manifest_paths:
         raise ValueError("At least one manifest path is required")
 
-    loaded_manifests: list[tuple[Path, list[str], list[dict[str, str]]]] = []
+    resolved_input_paths = discover_manifest_files(
+        [_resolve_repo_relative_path(m_path, repo_root) for m_path in manifest_paths],
+        include_siblings=False,
+    )
     unique_jobs: dict[str, dict[str, Any]] = {}
 
-    for m_path in manifest_paths:
-        resolved_m = _resolve_manifest_path(m_path, repo_root)
+    for resolved_m in resolved_input_paths:
         if not resolved_m.is_file():
             raise FileNotFoundError(f"Manifest not found: {resolved_m}")
-        fieldnames, rows = _read_manifest_rows(resolved_m)
-        loaded_manifests.append((resolved_m, fieldnames, rows))
-
+        _, rows = read_manifest_tsv(resolved_m)
         for row in rows:
             roi_rel = row["roi_path"].strip()
             if roi_rel not in unique_jobs:
@@ -232,22 +291,19 @@ def run_extraction(
                 num_skipped += 1
 
     updated_manifests: list[str] = []
-    if update_manifest_frames and extracted_frames_by_roi:
-        for m_path, fieldnames, rows in loaded_manifests:
-            changed = False
-            for row in rows:
-                roi_rel = row["roi_path"].strip()
-                if roi_rel not in extracted_frames_by_roi:
-                    continue
-                actual_t = extracted_frames_by_roi[roi_rel]
-                actual_dur = f"{round(actual_t / float(target_fps), 4):.4f}"
-                if row["num_frames"] != str(actual_t) or row["duration_sec"] != actual_dur:
-                    row["num_frames"] = str(actual_t)
-                    row["duration_sec"] = actual_dur
-                    changed = True
-            if changed:
-                _write_manifest_rows(m_path, fieldnames, rows)
-                updated_manifests.append(m_path.as_posix())
+    updated_summaries: list[str] = []
+    consistency_report: dict[str, Any] | None = None
+    if update_manifest_frames:
+        updated_manifests, updated_summaries, consistency_report = sync_manifests_from_rois(
+            resolved_input_paths,
+            frames_by_roi=extracted_frames_by_roi,
+            repo_root=repo_root,
+            target_fps=target_fps,
+            roi_size=roi_size,
+            sync_siblings=sync_siblings,
+            extra_sync_manifests=sync_manifests,
+            verify_consistency=True,
+        )
 
     total_frames = sum(extracted_frames_by_roi.values())
     mean_missing = (
@@ -276,11 +332,13 @@ def run_extraction(
         "strip_audio": LOCKED_STRIP_AUDIO,
         "input_modality": LOCKED_INPUT_MODALITY,
         "updated_manifests": updated_manifests,
+        "updated_summaries": updated_summaries,
+        "consistency_report": consistency_report,
         "failures": failures[:50],
     }
 
     resolved_stats_out = (
-        _resolve_manifest_path(stats_out, repo_root)
+        _resolve_repo_relative_path(stats_out, repo_root)
         if stats_out is not None
         else (repo_root / "data" / "processed" / "roi" / "preprocess_stats.json")
     )
@@ -288,7 +346,7 @@ def run_extraction(
     stats_payload["stats_path"] = resolved_stats_out.as_posix()
 
     if qa_out is not None:
-        resolved_qa_out = _resolve_manifest_path(qa_out, repo_root)
+        resolved_qa_out = _resolve_repo_relative_path(qa_out, repo_root)
         qa_items = [
             {
                 "id": job["id"],
@@ -315,7 +373,7 @@ def run_extraction(
 def _load_data_config(config_path: Path | None, repo_root: Path) -> dict[str, Any]:
     if config_path is None:
         return {}
-    resolved = _resolve_manifest_path(config_path, repo_root)
+    resolved = _resolve_repo_relative_path(config_path, repo_root)
     with resolved.open("r", encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
     return data if isinstance(data, dict) else {}
@@ -323,9 +381,14 @@ def _load_data_config(config_path: Path | None, repo_root: Path) -> dict[str, An
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Trích xuất ROI (T, 96, 96) uint8 @ 25 FPS và chạy Visual QA (T1-3)."
+        description="Trích xuất ROI (T, 96, 96) uint8 @ 25 FPS và đồng bộ manifest (T1-3)."
     )
-    parser.add_argument("--manifests", nargs="+", type=Path, required=True)
+    parser.add_argument("--manifests", nargs="+", type=Path, default=None)
+    parser.add_argument("--manifest-dir", type=Path, default=None)
+    parser.add_argument("--sync-manifests", nargs="+", type=Path, default=())
+    parser.add_argument("--no-sync-siblings", action="store_true")
+    parser.add_argument("--sync-only", action="store_true")
+    parser.add_argument("--check-consistency", action="store_true")
     parser.add_argument("--raw-root", type=Path, default=None)
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     parser.add_argument("--config", type=Path, default=None)
@@ -390,8 +453,60 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     roi_size = (int(raw_roi_size[0]), int(raw_roi_size[1]))
 
+    input_paths: list[Path] = list(args.manifests or ())
+    if args.manifest_dir is not None:
+        input_paths.append(args.manifest_dir)
+    if not input_paths:
+        raise SystemExit("Cần truyền `--manifests ...` hoặc `--manifest-dir ...`.")
+
+    if args.sync_only:
+        seed_paths = [_resolve_repo_relative_path(p, repo_root) for p in input_paths]
+        updated_manifests, updated_summaries, consistency = sync_manifests_from_rois(
+            seed_paths,
+            repo_root=repo_root,
+            target_fps=target_fps,
+            roi_size=roi_size,
+            sync_siblings=not args.no_sync_siblings,
+            extra_sync_manifests=args.sync_manifests,
+            verify_consistency=True,
+        )
+        print("=" * 72)
+        print(
+            f"[SyncManifests] updated_tsv={len(updated_manifests)} | "
+            f"updated_summary={len(updated_summaries)} | "
+            f"unique_roi={consistency['num_unique_roi_paths'] if consistency else 0} | "
+            f"checked_npy={consistency['checked_npy_files'] if consistency else 0}"
+        )
+        for path_str in updated_manifests:
+            print(f"  * synced: {path_str}")
+        for sum_str in updated_summaries:
+            print(f"  * summary: {sum_str}")
+        print("=" * 72)
+        return 0
+
+    if args.check_consistency and not args.update_manifest_frames and not args.qa_out:
+        check_paths = discover_manifest_files(
+            [_resolve_repo_relative_path(p, repo_root) for p in (*input_paths, *args.sync_manifests)],
+            include_siblings=not args.no_sync_siblings,
+        )
+        report = validate_manifest_consistency(
+            check_paths,
+            target_fps=target_fps,
+            check_npy_shapes=True,
+            check_summary=True,
+            repo_root=repo_root,
+        )
+        print("=" * 72)
+        print(
+            f"[CheckConsistency] OK | manifests={report['num_manifests']} | "
+            f"unique_roi={report['num_unique_roi_paths']} | "
+            f"checked_npy={report['checked_npy_files']}"
+        )
+        print("=" * 72)
+        return 0
+
     stats = run_extraction(
-        args.manifests,
+        input_paths,
         repo_root=repo_root,
         raw_root=args.raw_root.resolve() if args.raw_root is not None else None,
         precropped_lip_roi=precropped_mode,
@@ -400,6 +515,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         detector=args.detector,
         skip_existing=bool(args.skip_existing),
         update_manifest_frames=bool(args.update_manifest_frames),
+        sync_manifests=args.sync_manifests,
+        sync_siblings=not args.no_sync_siblings,
         stats_out=args.stats_out,
         qa_out=args.qa_out,
         qa_samples=args.qa_samples,
@@ -417,6 +534,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         f"- Tổng khung hình: {stats['total_frames']:,} ({stats['total_hours']:.3f}h @ {target_fps:.1f} FPS) "
         f"| mean_missing_face_ratio={stats['mean_missing_face_ratio']:.4f}"
     )
+    if stats["updated_manifests"]:
+        print(f"- Đã đồng bộ manifest: {len(stats['updated_manifests'])} tệp")
     print(f"- preprocess_stats.json: {stats['stats_path']}")
     if "qa_contact_sheet" in stats:
         print(

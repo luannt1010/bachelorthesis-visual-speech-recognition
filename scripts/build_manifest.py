@@ -42,6 +42,7 @@ from src.data.sources import (
     RawSampleRecord,
     is_valid_clip_id,
     safe_filename_component,
+    validate_manifest_consistency,
     validate_relative_posix_path,
 )
 
@@ -500,6 +501,7 @@ def build_manifests_from_records(
             name: {
                 "num_samples": len(rows),
                 "num_speakers": len({r.speaker_id for r in rows}),
+                "total_frames": sum(r.num_frames for r in rows),
                 "duration_sec": round(sum(r.duration_sec for r in rows), 2),
                 "duration_hr": round(sum(r.duration_sec for r in rows) / 3600.0, 4),
             }
@@ -632,6 +634,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         strict_proper_subsets=args.strict_subsets,
     )
     written = write_manifests_bundle(out_dir, manifests, summary)
+    validate_manifest_consistency(
+        list(written.values()),
+        target_fps=args.fps,
+        check_summary=True,
+        repo_root=repo_root,
+    )
 
     print("=" * 72)
     print(f"[Manifest:{args.dataset}] Đã xuất {len(written)} tệp TSV tại: {out_dir.as_posix()}")
