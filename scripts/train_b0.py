@@ -39,7 +39,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=None, help="Override random seed.")
     parser.add_argument(
+        "--exp-name",
+        type=str,
+        default=None,
+        help="Override experiment.name.",
+    )
+    parser.add_argument(
         "--epochs", type=int, default=None, help="Override number of training epochs."
+    )
+    parser.add_argument(
+        "--batch-size", type=int, default=None, help="Override train batch_size."
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=None,
+        help="Override train grad_accum_steps.",
+    )
+    parser.add_argument("--lr", type=float, default=None, help="Override learning rate.")
+    parser.add_argument(
+        "--max-decode-len",
+        type=int,
+        default=None,
+        help="Override train max_decode_len.",
     )
     parser.add_argument(
         "--device",
@@ -52,6 +74,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Override root directory where runs/<exp_name>_seed<S>/ is written.",
+    )
+    parser.add_argument(
+        "--train-manifest",
+        type=str,
+        default=None,
+        help="Override data.train_manifest.",
+    )
+    parser.add_argument(
+        "--val-manifest",
+        type=str,
+        default=None,
+        help="Override data.val_manifest.",
+    )
+    parser.add_argument(
+        "--test-manifest",
+        type=str,
+        default=None,
+        help="Override data.test_manifest.",
+    )
+    parser.add_argument(
+        "--no-val",
+        action="store_true",
+        help="Skip validation split evaluation and prediction export.",
+    )
+    parser.add_argument(
+        "--no-test",
+        action="store_true",
+        help="Skip test split prediction export.",
+    )
+    parser.add_argument(
+        "--eval-train",
+        action="store_true",
+        help="Export predictions_train.jsonl on the train manifest after training.",
     )
     parser.add_argument(
         "--dummy",
@@ -67,7 +122,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _load_real_components(cfg: dict[str, Any]) -> tuple[dict[str, Any], DataLoader, DataLoader | None, DataLoader | None, Any]:
+def _load_real_components(
+    cfg: dict[str, Any],
+    *,
+    skip_val: bool = False,
+    skip_test: bool = False,
+    eval_train: bool = False,
+) -> tuple[
+    dict[str, Any],
+    DataLoader,
+    DataLoader | None,
+    DataLoader | None,
+    DataLoader | None,
+    Any,
+]:
     """Nạp tokenizer và DataLoader thật từ module T1-4 / T1-5 của Thành viên 1."""
     try:
         from src.data.dataset import VSRDataset, collate_fn
@@ -105,9 +173,22 @@ def _load_real_components(cfg: dict[str, Any]) -> tuple[dict[str, Any], DataLoad
         collate_fn=collate_fn,
     )
 
+    train_eval_loader = None
+    if eval_train:
+        train_eval_ds = VSRDataset(
+            train_manifest, tokenizer=tokenizer, split="train", hflip_prob=0.0
+        )
+        train_eval_loader = DataLoader(
+            train_eval_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            collate_fn=collate_fn,
+        )
+
     val_loader = None
     val_manifest = data_cfg.get("val_manifest")
-    if val_manifest and Path(val_manifest).exists():
+    if not skip_val and val_manifest and Path(val_manifest).exists():
         val_ds = VSRDataset(val_manifest, tokenizer=tokenizer, split="val")
         val_loader = DataLoader(
             val_ds,
@@ -119,7 +200,7 @@ def _load_real_components(cfg: dict[str, Any]) -> tuple[dict[str, Any], DataLoad
 
     test_loader = None
     test_manifest = data_cfg.get("test_manifest")
-    if test_manifest and Path(test_manifest).exists():
+    if not skip_test and test_manifest and Path(test_manifest).exists():
         test_ds = VSRDataset(test_manifest, tokenizer=tokenizer, split="test")
         test_loader = DataLoader(
             test_ds,
@@ -129,7 +210,7 @@ def _load_real_components(cfg: dict[str, Any]) -> tuple[dict[str, Any], DataLoad
             collate_fn=collate_fn,
         )
 
-    return vocab_meta, train_loader, val_loader, test_loader, tokenizer.decode
+    return vocab_meta, train_loader, val_loader, test_loader, train_eval_loader, tokenizer.decode
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -137,16 +218,34 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     cfg = load_yaml(args.config)
 
     exp_cfg = cfg.setdefault("experiment", {})
+    data_cfg = cfg.setdefault("data", {})
     train_cfg_dict = cfg.setdefault("train", {})
 
     if args.seed is not None:
         exp_cfg["seed"] = args.seed
+    if args.exp_name is not None:
+        exp_cfg["name"] = args.exp_name
     if args.epochs is not None:
         train_cfg_dict["epochs"] = args.epochs
+    if args.batch_size is not None:
+        train_cfg_dict["batch_size"] = args.batch_size
+    if args.grad_accum_steps is not None:
+        train_cfg_dict["grad_accum_steps"] = args.grad_accum_steps
+    if args.lr is not None:
+        train_cfg_dict["lr"] = args.lr
+    if args.max_decode_len is not None:
+        train_cfg_dict["max_decode_len"] = args.max_decode_len
     if args.device is not None:
         train_cfg_dict["device"] = args.device
     if args.runs_dir is not None:
         exp_cfg["runs_dir"] = args.runs_dir
+    if args.train_manifest is not None:
+        data_cfg["train_manifest"] = args.train_manifest
+        exp_cfg["trained_data"] = Path(args.train_manifest).stem
+    if args.val_manifest is not None:
+        data_cfg["val_manifest"] = args.val_manifest
+    if args.test_manifest is not None:
+        data_cfg["test_manifest"] = args.test_manifest
 
     seed = int(exp_cfg.get("seed", 42))
     deterministic = bool(exp_cfg.get("deterministic", True))
@@ -165,22 +264,36 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             seed=seed,
             **vocab_meta,
         )
-        val_loader = build_dummy_dataloader(
-            num_samples=max(1, args.dummy_samples // 2),
-            batch_size=batch_size,
-            seed=seed + 1,
-            **vocab_meta,
+        val_loader = (
+            None
+            if args.no_val
+            else build_dummy_dataloader(
+                num_samples=max(1, args.dummy_samples // 2),
+                batch_size=batch_size,
+                seed=seed + 1,
+                **vocab_meta,
+            )
         )
-        test_loader = build_dummy_dataloader(
-            num_samples=max(1, args.dummy_samples // 2),
-            batch_size=batch_size,
-            seed=seed + 2,
-            **vocab_meta,
+        test_loader = (
+            None
+            if args.no_test
+            else build_dummy_dataloader(
+                num_samples=max(1, args.dummy_samples // 2),
+                batch_size=batch_size,
+                seed=seed + 2,
+                **vocab_meta,
+            )
         )
+        train_eval_loader = train_loader if args.eval_train else None
         decode_fn = None
     else:
-        vocab_meta, train_loader, val_loader, test_loader, decode_fn = (
-            _load_real_components(cfg)
+        vocab_meta, train_loader, val_loader, test_loader, train_eval_loader, decode_fn = (
+            _load_real_components(
+                cfg,
+                skip_val=args.no_val,
+                skip_test=args.no_test,
+                eval_train=args.eval_train,
+            )
         )
 
     model = build_vsr_seq2seq(cfg.get("model", {}), **vocab_meta)
@@ -199,6 +312,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         train_loader=train_loader,
         val_loader=val_loader,
         test_loader=test_loader,
+        train_eval_loader=train_eval_loader,
     )
     print(
         f"[{exp_name}] Done | run_dir={run_dir} | best_epoch={summary['best_epoch']} "

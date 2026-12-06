@@ -1,0 +1,55 @@
+# Cấu hình P1: VideoViTFrontend -> ConformerEncoder -> RNNDecoder (T2-6)
+experiment:
+  name: p1_vit_conformer
+  seed: 42
+  deterministic: true
+  init_source: scratch
+  trained_data: vicocktail_1h
+  runs_dir: runs
+
+data:
+  train_manifest: data/manifests/train_1h.tsv
+  val_manifest: data/manifests/val.tsv
+  test_manifest: data/manifests/test.tsv
+  vocab_path: data/manifests/vocab.json
+  num_workers: 0
+
+model:
+  frontend:
+    type: video_vit
+    in_channels: 1
+    img_size: 88
+    patch_size: 8
+    tubelet_size: 3
+    temporal_stride: 1
+    embed_dim: 256
+    out_dim: 256
+    num_layers: 4
+    num_heads: 4
+    mlp_ratio: 4.0
+    dropout: 0.1
+    pool: cls
+  encoder:
+    type: conformer
+    d_model: 256
+    num_layers: 4
+    num_heads: 4
+    dropout_rate: 0.1
+  decoder:
+    type: rnn
+    cell_type: gru
+    hidden_dim: 256
+    embed_dim: 128
+    num_layers: 2
+    decoder_dropout: 0.2
+
+train:
+  batch_size: 2
+  grad_accum_steps: 4
+  epochs: 30
+  lr: 0.0003
+  weight_decay: 0.0001
+  grad_clip_norm: 5.0
+  use_amp: true
+  max_decode_len: 320
+  device: auto

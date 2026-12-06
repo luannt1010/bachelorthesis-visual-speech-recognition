@@ -4,7 +4,7 @@ experiment:
   seed: 42
   deterministic: true
   init_source: scratch
-  trained_data: lrs3_subset_1h
+  trained_data: vicocktail_1h
   runs_dir: runs
 
 data:
@@ -38,12 +38,12 @@ model:
     decoder_dropout: 0.2
 
 train:
-  batch_size: 1
-  grad_accum_steps: 8
+  batch_size: 4
+  grad_accum_steps: 2
   epochs: 30
   lr: 0.0003
   weight_decay: 0.0001
   grad_clip_norm: 5.0
   use_amp: true
-  max_decode_len: 128
+  max_decode_len: 320
   device: auto
