@@ -363,6 +363,7 @@ class VSRTrainer:
         val_loader: Iterable[Any] | None = None,
         test_loader: Iterable[Any] | None = None,
         preprocess_sec: float | None = None,
+        train_eval_loader: Iterable[Any] | None = None,
     ) -> dict[str, Any]:
         """Huấn luyện đủ số epoch, lưu best.pt và xuất đủ artifact thí nghiệm."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -376,17 +377,20 @@ class VSRTrainer:
 
         with profile_phase(self.device) as train_stats:
             for epoch in range(1, self.cfg.epochs + 1):
+                epoch_start = time.perf_counter()
                 train_loss = self.train_one_epoch(train_loader)
                 val_loss = (
                     self.evaluate_loss(val_loader) if val_loader is not None else None
                 )
                 metric = val_loss if val_loss is not None else train_loss
+                epoch_sec = time.perf_counter() - epoch_start
 
                 history.append(
                     {
                         "epoch": epoch,
                         "train_loss": train_loss,
                         "val_loss": val_loss,
+                        "epoch_sec": round(epoch_sec, 3),
                     }
                 )
 
@@ -395,6 +399,16 @@ class VSRTrainer:
                     best_epoch = epoch
                     self.save_checkpoint(best_ckpt_path, epoch=epoch, best_metric=metric)
 
+                val_str = f"{val_loss:.4f}" if val_loss is not None else "n/a"
+                print(
+                    f"[Epoch {epoch:03d}/{self.cfg.epochs:03d}] "
+                    f"train_loss={train_loss:.4f} | val_loss={val_str} "
+                    f"| best={best_metric:.4f} | {epoch_sec:.1f}s",
+                    flush=True,
+                )
+
+        write_json(self.run_dir / "history.json", history)
+
         # Nạp lại best checkpoint trước khi xuất dự đoán val/test.
         if best_ckpt_path.exists():
             ckpt = torch.load(best_ckpt_path, map_location=self.device, weights_only=True)
@@ -402,6 +416,15 @@ class VSRTrainer:
 
         infer_sec = 0.0
         infer_peaks: list[float] = []
+
+        if train_eval_loader is not None:
+            with profile_phase(self.device) as train_infer_stats:
+                self.predict_and_export(
+                    train_eval_loader, self.run_dir / "predictions_train.jsonl"
+                )
+            infer_sec += float(train_infer_stats["elapsed_sec"])
+            if train_infer_stats["peak_vram_mb"] is not None:
+                infer_peaks.append(float(train_infer_stats["peak_vram_mb"]))
 
         if val_loader is not None:
             with profile_phase(self.device) as val_infer_stats:
