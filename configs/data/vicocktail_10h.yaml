@@ -1,0 +1,48 @@
+# Option A Primary Benchmark: ViCocktail 10-Hour Subset
+protocol: option_a
+dataset: vicocktail
+hf_repo_id: nguyenvulebinh/ViCocktail
+subset_name: train_10h
+role: primary_low_resource_benchmark
+language: vi
+seed: 42
+
+target_hours: 10.0
+val_target_hours: 2.0
+nested_subset_of: train_30h
+speaker_disjoint: true
+preserve_official_test_set: true
+official_test_speakers: 36
+
+modality:
+  input_modality: visual_only
+  strip_audio: true
+
+text_normalization:
+  unicode_normalization: NFC
+  preserve_diacritics: true
+  lowercase: true
+  wer_unit: whitespace_syllable
+
+paths:
+  raw_dir: data/raw/vicocktail
+  roi_cache_dir: data/processed/roi/vicocktail
+  manifest_dir: data/manifests
+  train_manifest: data/manifests/train_10h.tsv
+  val_manifest: data/manifests/val.tsv
+  test_manifest: data/manifests/test.tsv
+  vocab_path: data/manifests/vocab.json
+
+preprocessing:
+  precropped_lip_roi: true
+  skip_face_detection: true
+  roi_size: [96, 96]
+  roi_height: 96
+  roi_width: 96
+  fps: 25.0
+  target_fps: 25.0
+  strip_audio: true
+  input_modality: visual_only
+  grayscale: true
+  min_duration_sec: 0.4
+  max_duration_sec: 25.0
