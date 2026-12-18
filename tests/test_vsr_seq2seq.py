@@ -133,6 +133,33 @@ class TestVSRSeq2Seq(unittest.TestCase):
                 self.assertEqual(model.decoder.decoder.hidden_size, 256)
                 self.assertEqual(model.decoder.decoder.num_layers, 2)
 
+    def test_hybrid_ctc_head_and_ctc_greedy_decode(self):
+        model = build_vsr_seq2seq(
+            small_model_config("bigru", "gru"),
+            vocab_size=VOCAB_SIZE,
+            pad_id=PAD_ID,
+            bos_id=BOS_ID,
+            eos_id=EOS_ID,
+        )
+        self.assertIsNotNone(model.ctc_head)
+        attn_logits, ctc_logits, enc_mask = model.forward_with_ctc(
+            self.videos, self.video_lens, self.tgt_in
+        )
+        self.assertEqual(attn_logits.shape, (2, 4, VOCAB_SIZE))
+        self.assertEqual(ctc_logits.shape, (2, 5, VOCAB_SIZE))
+        self.assertEqual(enc_mask.shape, (2, 5))
+
+        loss = ctc_logits.square().mean() + attn_logits.square().mean()
+        loss.backward()
+        self.assertIsNotNone(model.ctc_head.weight.grad)
+
+        model.eval()
+        ctc_preds = model.ctc_greedy_decode(
+            self.videos, self.video_lens, blank_id=PAD_ID, pad_id=PAD_ID, eos_id=EOS_ID
+        )
+        self.assertEqual(ctc_preds.size(0), 2)
+        self.assertGreaterEqual(ctc_preds.size(1), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

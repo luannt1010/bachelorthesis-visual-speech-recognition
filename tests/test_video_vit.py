@@ -195,6 +195,50 @@ class TestVideoViTFrontend(unittest.TestCase):
         self.assertGreaterEqual(pred_ids.size(1), 1)
         self.assertLessEqual(pred_ids.size(1), 6)
 
+    def test_pretrained_load_and_gradual_unfreeze(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "pretrained_vit.pt"
+            fake_state = {
+                "patch_embed.proj.weight": torch.randn(16, 3, 8, 8),
+                "patch_embed.proj.bias": torch.randn(16),
+                "pos_embed": torch.randn(1, 17, 16),  # 1 cls + 4x4 grid
+            }
+            torch.save(fake_state, ckpt_path)
+
+            frontend = VideoViTFrontend(
+                in_channels=1,
+                img_size=32,
+                patch_size=8,
+                tubelet_size=3,
+                embed_dim=16,
+                out_dim=12,
+                num_layers=2,
+                num_heads=2,
+                pretrained_path=str(ckpt_path),
+                freeze_warmup_epochs=2,
+                unfreeze_layers_per_epoch=1,
+            )
+
+            # Warmup epochs 1 & 2: backbone frozen, proj trainable
+            for ep in (1, 2):
+                frontend.configure_finetune_epoch(ep)
+                self.assertFalse(frontend.tubelet_embed.weight.requires_grad)
+                self.assertFalse(frontend.encoder.layers[0].linear1.weight.requires_grad)
+                self.assertFalse(frontend.encoder.layers[1].linear1.weight.requires_grad)
+                self.assertTrue(frontend.proj.weight.requires_grad)
+
+            # Epoch 3: top 1 layer unfrozen
+            frontend.configure_finetune_epoch(3)
+            self.assertFalse(frontend.encoder.layers[0].linear1.weight.requires_grad)
+            self.assertTrue(frontend.encoder.layers[1].linear1.weight.requires_grad)
+
+            # Epoch 4: all layers + tubelet_embed unfrozen
+            frontend.configure_finetune_epoch(4)
+            self.assertTrue(frontend.encoder.layers[0].linear1.weight.requires_grad)
+            self.assertTrue(frontend.tubelet_embed.weight.requires_grad)
+
 
 if __name__ == "__main__":
     unittest.main()
