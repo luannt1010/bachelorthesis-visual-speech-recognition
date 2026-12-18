@@ -79,6 +79,32 @@ class TestConv3D2DFrontend(unittest.TestCase):
         with self.assertRaises(ValueError):
             frontend(torch.randn(1, 1, 4, 32, 32), torch.tensor([0]))
 
+    def test_train_mode_excludes_padding_from_batchnorm_and_builds_resnet18(self):
+        default_resnet18 = Conv3D2DFrontend()
+        self.assertEqual(len(default_resnet18.backbone2d), 8)
+
+        frontend = Conv3D2DFrontend(
+            stem_channels=8,
+            stage_channels=(8, 16),
+            blocks_per_stage=(2, 2),
+            out_dim=12,
+            norm_type="batch",
+        ).train()
+        gen = torch.Generator().manual_seed(17)
+        videos = torch.randn(2, 1, 6, 32, 32, generator=gen)
+        video_lens = torch.tensor([6, 3], dtype=torch.long)
+
+        altered = videos.clone()
+        altered[1, :, 3:] = 999.0
+
+        with torch.no_grad():
+            feats, _ = frontend(videos, video_lens)
+            altered_feats, _ = frontend(altered, video_lens)
+
+        torch.testing.assert_close(feats[1, 3:], torch.zeros_like(feats[1, 3:]))
+        torch.testing.assert_close(altered_feats[1, :3], feats[1, :3])
+        torch.testing.assert_close(altered_feats[0, :6], feats[0, :6])
+
 
 if __name__ == "__main__":
     unittest.main()

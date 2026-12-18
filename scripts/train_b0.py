@@ -58,6 +58,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--lr", type=float, default=None, help="Override learning rate.")
     parser.add_argument(
+        "--ctc-weight",
+        type=float,
+        default=None,
+        help="Override train.ctc_weight (0.3 for Hybrid, 1.0 for CTC-only).",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="Override data.num_workers.",
+    )
+    parser.add_argument(
         "--max-decode-len",
         type=int,
         default=None,
@@ -161,54 +173,79 @@ def _load_real_components(
     }
 
     batch_size = int(train_cfg.get("batch_size", 1))
-    num_workers = int(data_cfg.get("num_workers", 0))
+    num_workers = int(data_cfg.get("num_workers", 2))
+    pin_memory = bool(data_cfg.get("pin_memory", True))
+    persistent_workers = bool(data_cfg.get("persistent_workers", num_workers > 0)) and num_workers > 0
+
+    crop_size = int(data_cfg.get("crop_size", 88))
+    hflip_prob = float(data_cfg.get("hflip_prob", 0.5))
+    mean = float(data_cfg.get("mean", 0.421))
+    std = float(data_cfg.get("std", 0.165))
+
+    def _make_loader(ds: VSRDataset, *, shuffle: bool) -> DataLoader:
+        kwargs: dict[str, Any] = {
+            "batch_size": batch_size,
+            "shuffle": shuffle,
+            "num_workers": num_workers,
+            "pin_memory": pin_memory,
+            "collate_fn": collate_fn,
+        }
+        if num_workers > 0:
+            kwargs["persistent_workers"] = persistent_workers
+        return DataLoader(ds, **kwargs)
 
     train_manifest = data_cfg["train_manifest"]
-    train_ds = VSRDataset(train_manifest, tokenizer=tokenizer, split="train")
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        collate_fn=collate_fn,
+    train_ds = VSRDataset(
+        train_manifest,
+        tokenizer=tokenizer,
+        split="train",
+        crop_size=crop_size,
+        hflip_prob=hflip_prob,
+        mean=mean,
+        std=std,
     )
+    train_loader = _make_loader(train_ds, shuffle=True)
 
     train_eval_loader = None
     if eval_train:
         train_eval_ds = VSRDataset(
-            train_manifest, tokenizer=tokenizer, split="train", hflip_prob=0.0
+            train_manifest,
+            tokenizer=tokenizer,
+            split="train",
+            crop_size=crop_size,
+            hflip_prob=0.0,
+            mean=mean,
+            std=std,
         )
-        train_eval_loader = DataLoader(
-            train_eval_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            collate_fn=collate_fn,
-        )
+        train_eval_loader = _make_loader(train_eval_ds, shuffle=False)
 
     val_loader = None
     val_manifest = data_cfg.get("val_manifest")
     if not skip_val and val_manifest and Path(val_manifest).exists():
-        val_ds = VSRDataset(val_manifest, tokenizer=tokenizer, split="val")
-        val_loader = DataLoader(
-            val_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            collate_fn=collate_fn,
+        val_ds = VSRDataset(
+            val_manifest,
+            tokenizer=tokenizer,
+            split="val",
+            crop_size=crop_size,
+            hflip_prob=0.0,
+            mean=mean,
+            std=std,
         )
+        val_loader = _make_loader(val_ds, shuffle=False)
 
     test_loader = None
     test_manifest = data_cfg.get("test_manifest")
     if not skip_test and test_manifest and Path(test_manifest).exists():
-        test_ds = VSRDataset(test_manifest, tokenizer=tokenizer, split="test")
-        test_loader = DataLoader(
-            test_ds,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            collate_fn=collate_fn,
+        test_ds = VSRDataset(
+            test_manifest,
+            tokenizer=tokenizer,
+            split="test",
+            crop_size=crop_size,
+            hflip_prob=0.0,
+            mean=mean,
+            std=std,
         )
+        test_loader = _make_loader(test_ds, shuffle=False)
 
     return vocab_meta, train_loader, val_loader, test_loader, train_eval_loader, tokenizer.decode
 
@@ -233,6 +270,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         train_cfg_dict["grad_accum_steps"] = args.grad_accum_steps
     if args.lr is not None:
         train_cfg_dict["lr"] = args.lr
+    if args.ctc_weight is not None:
+        train_cfg_dict["ctc_weight"] = args.ctc_weight
+    if args.num_workers is not None:
+        data_cfg["num_workers"] = args.num_workers
     if args.max_decode_len is not None:
         train_cfg_dict["max_decode_len"] = args.max_decode_len
     if args.device is not None:

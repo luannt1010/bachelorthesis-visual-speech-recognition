@@ -196,6 +196,67 @@ class TestConfigAndTrainerB0(unittest.TestCase):
             self.assertTrue((run_dir / "resource.json").exists())
             self.assertEqual(summary["best_epoch"], 1)
 
+    def test_trainer_hybrid_ctc_scheduler_val_cer_and_ctc_only(self):
+        for ctc_weight in (0.3, 1.0):
+            with self.subTest(ctc_weight=ctc_weight):
+                seed_everything(42, deterministic=False)
+                model = build_vsr_seq2seq(
+                    tiny_b0_cfg("gru"),
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                )
+                train_loader = build_dummy_dataloader(
+                    num_samples=2,
+                    batch_size=2,
+                    min_frames=8,
+                    max_frames=10,
+                    roi_size=32,
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                    max_target_len=3,
+                    seed=42,
+                )
+                val_loader = build_dummy_dataloader(
+                    num_samples=2,
+                    batch_size=2,
+                    min_frames=8,
+                    max_frames=10,
+                    roi_size=32,
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                    max_target_len=3,
+                    seed=43,
+                )
+                with TemporaryDirectory() as tmpdir:
+                    trainer = VSRTrainer(
+                        model=model,
+                        pad_id=PAD_ID,
+                        bos_id=BOS_ID,
+                        eos_id=EOS_ID,
+                        run_dir=Path(tmpdir) / f"ctc_{ctc_weight}",
+                        train_cfg=TrainConfig(
+                            epochs=3,
+                            lr=1e-2,
+                            ctc_weight=ctc_weight,
+                            label_smoothing=0.1,
+                            warmup_epochs=1,
+                            scheduler_type="cosine",
+                            select_best_by="val_cer",
+                            device="cpu",
+                        ),
+                    )
+                    summary = trainer.fit(train_loader=train_loader, val_loader=val_loader)
+                    self.assertEqual(len(summary["history"]), 3)
+                    self.assertIn("val_cer", summary["history"][0])
+                    self.assertIsNotNone(summary["history"][0]["val_cer"])
+                    self.assertIn("lr", summary["history"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
