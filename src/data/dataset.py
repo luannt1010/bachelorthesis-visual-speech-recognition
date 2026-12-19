@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import csv
 import math
+import random
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from src.data.tokenizer import BaseTokenizer
 
@@ -32,6 +33,193 @@ DEFAULT_PIXEL_MEAN = 0.421
 DEFAULT_PIXEL_STD = 0.165
 
 
+class TimeMasking:
+    """Che phủ ngẫu nhiên một số đoạn khung hình liên tiếp theo trục thời gian cho VSR."""
+
+    def __init__(
+        self,
+        num_masks: int = 2,
+        max_mask_ratio: float = 0.15,
+        max_total_ratio: float = 0.30,
+        fill_mode: str = "mean",
+        p: float = 0.5,
+        time_dim: int | None = None,
+    ) -> None:
+        if num_masks < 0:
+            raise ValueError(f"num_masks must be >= 0, got {num_masks}")
+        if not 0.0 <= max_mask_ratio <= 1.0:
+            raise ValueError(f"max_mask_ratio must be in [0, 1], got {max_mask_ratio}")
+        if not 0.0 <= max_total_ratio <= 1.0:
+            raise ValueError(f"max_total_ratio must be in [0, 1], got {max_total_ratio}")
+        if fill_mode not in ("mean", "zero"):
+            raise ValueError(f"fill_mode must be 'mean' or 'zero', got {fill_mode!r}")
+        if not 0.0 <= p <= 1.0:
+            raise ValueError(f"p must be in [0, 1], got {p}")
+        if time_dim is not None and time_dim not in (0, 1):
+            raise ValueError(f"time_dim must be None, 0, or 1, got {time_dim}")
+
+        self.num_masks = int(num_masks)
+        self.max_mask_ratio = float(max_mask_ratio)
+        self.max_total_ratio = float(max_total_ratio)
+        self.fill_mode = fill_mode
+        self.p = float(p)
+        self.time_dim = time_dim
+
+    def __call__(
+        self,
+        video: torch.Tensor,
+        *,
+        augment: bool | None = None,
+        is_train: bool = True,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        if not isinstance(video, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor video, got {type(video).__name__}")
+        if video.ndim not in (3, 4):
+            raise ValueError(
+                f"Expected 3D (T, H, W) or 4D (C, T, H, W) tensor, got shape {tuple(video.shape)}"
+            )
+
+        active = is_train if augment is None else bool(augment)
+        if not active or self.p <= 0.0 or self.num_masks == 0:
+            return video
+
+        if self.p < 1.0:
+            prob = float(torch.rand(1, generator=generator).item())
+            if prob >= self.p:
+                return video
+
+        axis = (0 if video.ndim == 3 else 1) if self.time_dim is None else self.time_dim
+        if video.ndim == 3 and axis != 0:
+            raise ValueError(f"time_dim={axis} is invalid for 3D tensor")
+
+        t_len = int(video.size(axis))
+        if t_len <= 1:
+            return video
+
+        max_total_frames = min(t_len - 1, math.floor(t_len * self.max_total_ratio))
+        max_single_frames = math.floor(t_len * self.max_mask_ratio)
+        if max_total_frames <= 0 or max_single_frames <= 0:
+            return video
+
+        masked = torch.zeros(t_len, dtype=torch.bool)
+        for _ in range(self.num_masks):
+            remaining = max_total_frames - int(masked.sum().item())
+            upper = min(max_single_frames, remaining)
+            if upper <= 0:
+                break
+            width = int(torch.randint(1, upper + 1, (1,), generator=generator).item())
+            start = int(torch.randint(0, t_len - width + 1, (1,), generator=generator).item())
+            span = torch.zeros(t_len, dtype=torch.bool)
+            span[start : start + width] = True
+            combined = masked | span
+            if int(combined.sum().item()) <= max_total_frames:
+                masked = combined
+            else:
+                # Chỉ bổ sung đủ phần ngân sách còn lại để không vượt max_total_frames.
+                need = max_total_frames - int(masked.sum().item())
+                for pos in range(start, start + width):
+                    if not masked[pos]:
+                        masked[pos] = True
+                        need -= 1
+                        if need <= 0:
+                            break
+
+        if not bool(masked.any().item()):
+            return video
+
+        out = video.clone()
+        mask_idx = masked.to(device=video.device)
+        if self.fill_mode == "zero":
+            if axis == 0:
+                out[mask_idx] = 0
+            else:
+                out[:, mask_idx] = 0
+        else:
+            if video.ndim == 3:
+                fill_val = video.to(dtype=torch.float32).mean().to(dtype=video.dtype)
+                out[mask_idx] = fill_val
+            elif axis == 1:
+                fill_val = (
+                    video.to(dtype=torch.float32)
+                    .mean(dim=(1, 2, 3), keepdim=True)
+                    .to(dtype=video.dtype)
+                )
+                out[:, mask_idx] = fill_val
+            else:
+                fill_val = (
+                    video.to(dtype=torch.float32)
+                    .mean(dim=(0, 2, 3), keepdim=True)
+                    .to(dtype=video.dtype)
+                )
+                out[mask_idx] = fill_val
+        return out
+
+
+class LengthBucketBatchSampler(Sampler[list[int]]):
+    """Gom batch theo nhóm độ dài ``num_frames`` để giảm padding trong khi vẫn xáo trộn."""
+
+    def __init__(
+        self,
+        lengths: Sequence[int],
+        batch_size: int,
+        bucket_multiplier: int = 8,
+        shuffle: bool = True,
+        drop_last: bool = False,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if bucket_multiplier < 1:
+            raise ValueError(f"bucket_multiplier must be >= 1, got {bucket_multiplier}")
+
+        self.lengths = [int(x) for x in lengths]
+        if any(x < 0 for x in self.lengths):
+            raise ValueError("lengths must be non-negative integers")
+
+        self.batch_size = int(batch_size)
+        self.bucket_multiplier = int(bucket_multiplier)
+        self.shuffle = bool(shuffle)
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        n = len(self.lengths)
+        if self.drop_last:
+            return n // self.batch_size
+        return (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        n = len(self.lengths)
+        if n == 0:
+            return iter(())
+
+        rng = random.Random(self.seed + self.epoch)
+        indices = list(range(n))
+        if self.shuffle:
+            rng.shuffle(indices)
+
+        pool_size = self.batch_size * self.bucket_multiplier
+        batches: list[list[int]] = []
+        for pool_start in range(0, n, pool_size):
+            pool = indices[pool_start : pool_start + pool_size]
+            pool.sort(key=lambda idx: self.lengths[idx])
+            for b_start in range(0, len(pool), self.batch_size):
+                batch = pool[b_start : b_start + self.batch_size]
+                if self.drop_last and len(batch) < self.batch_size:
+                    continue
+                batches.append(batch)
+
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
+
+
 class VSRDataset(Dataset):
     """Dataset đọc manifest 8 cột, nạp ROI ``.npy`` uint8 và chuẩn bị mẫu VSR."""
 
@@ -45,6 +233,12 @@ class VSRDataset(Dataset):
         mean: float = DEFAULT_PIXEL_MEAN,
         std: float = DEFAULT_PIXEL_STD,
         hflip_prob: float = 0.5,
+        time_mask_prob: float = 0.0,
+        time_mask_num_masks: int = 2,
+        time_mask_max_ratio: float = 0.15,
+        time_mask_max_total_ratio: float = 0.30,
+        time_mask_fill_mode: str = "mean",
+        time_mask: TimeMasking | None = None,
         root_dir: str | Path | None = None,
         verify_num_frames: bool = True,
         validate_paths: bool = True,
@@ -59,6 +253,8 @@ class VSRDataset(Dataset):
             raise ValueError(f"mean must be finite, got {mean}")
         if not 0.0 <= hflip_prob <= 1.0:
             raise ValueError(f"hflip_prob must be in [0, 1], got {hflip_prob}")
+        if not 0.0 <= time_mask_prob <= 1.0:
+            raise ValueError(f"time_mask_prob must be in [0, 1], got {time_mask_prob}")
 
         self.manifest_path = Path(manifest_path).resolve()
         if not self.manifest_path.is_file():
@@ -71,12 +267,29 @@ class VSRDataset(Dataset):
         self.mean = float(mean)
         self.std = float(std)
         self.hflip_prob = float(hflip_prob)
+        self.time_mask_prob = float(time_mask_prob)
+        if time_mask is not None:
+            self.time_masking: TimeMasking | None = time_mask
+        elif self.time_mask_prob > 0.0:
+            self.time_masking = TimeMasking(
+                num_masks=time_mask_num_masks,
+                max_mask_ratio=time_mask_max_ratio,
+                max_total_ratio=time_mask_max_total_ratio,
+                fill_mode=time_mask_fill_mode,
+                p=self.time_mask_prob,
+            )
+        else:
+            self.time_masking = None
         self.root_dir = (
             Path(root_dir).resolve() if root_dir is not None else REPO_ROOT
         )
         self.verify_num_frames = bool(verify_num_frames)
 
         self.samples = self._load_manifest(validate_paths=validate_paths)
+
+    def get_frame_lengths(self) -> list[int]:
+        """Trả về danh sách ``num_frames`` trực tiếp từ manifest mà không phải đọc ``.npy``."""
+        return [int(sample["num_frames"]) for sample in self.samples]
 
     def _resolve_roi_path(self, raw_roi_path: str) -> Path:
         raw_path = Path(raw_roi_path)
@@ -242,6 +455,8 @@ class VSRDataset(Dataset):
         roi = self._load_roi(sample["roi_path"], expected_frames=sample["num_frames"])
         cropped = self._crop_and_augment(roi)
         video = self._normalize_video(cropped)
+        if self.is_train and self.time_masking is not None:
+            video = self.time_masking(video, is_train=True)
 
         transcript = sample["transcript"]
         tokens = self.tokenizer.encode(transcript)

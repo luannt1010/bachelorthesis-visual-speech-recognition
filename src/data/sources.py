@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
+from src.eval.metrics import normalize_text
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FPS = 25.0
 
@@ -58,16 +60,22 @@ class RawSampleRecord:
     error_detail: str = ""
 
 
-def normalize_transcript(text: str | None, *, lowercase: bool = True) -> str:
-    """Chuẩn hóa câu về 1 dòng Unicode NFC, giữ nguyên 100% dấu và thanh điệu tiếng Việt."""
+def normalize_transcript(
+    text: str | None,
+    *,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+) -> str:
+    """Chuẩn hóa câu theo bộ ``normalize_text`` (NFC + hạ chữ thường + bỏ dấu câu), giữ nguyên dấu tiếng Việt."""
     if text is None or not isinstance(text, str):
         return ""
-    nfc = unicodedata.normalize("NFC", text)
-    collapsed = " ".join(nfc.split())
+    collapsed = normalize_text(
+        text,
+        lowercase=lowercase,
+        strip_punctuation=strip_punctuation,
+    )
     if not collapsed:
         return ""
-    if lowercase:
-        collapsed = unicodedata.normalize("NFC", collapsed.lower())
     if not any(ch.isalnum() for ch in collapsed):
         return ""
     return collapsed
@@ -273,6 +281,7 @@ def iter_vicocktail_tar_samples(
     default_split: str | None = None,
     fps: float = DEFAULT_FPS,
     lowercase: bool = True,
+    strip_punctuation: bool = True,
 ) -> Iterator[RawSampleRecord]:
     """Đọc toàn bộ mẫu trong một shard `.tar` của ViCocktail (kể cả mẫu lỗi thiếu trường)."""
     if fps <= 0:
@@ -349,7 +358,11 @@ def iter_vicocktail_tar_samples(
             error_type = "missing_transcript"
             error_detail = "Missing .label member"
         else:
-            transcript = normalize_transcript(entry.get("label"), lowercase=lowercase)
+            transcript = normalize_transcript(
+                entry.get("label"),
+                lowercase=lowercase,
+                strip_punctuation=strip_punctuation,
+            )
             if not transcript:
                 error_type = "empty_transcript"
                 error_detail = "Empty or non-alphanumeric .label"
@@ -391,6 +404,7 @@ def scan_vicocktail_records(
     fps: float = DEFAULT_FPS,
     include_noisy_test: bool = False,
     lowercase: bool = True,
+    strip_punctuation: bool = True,
 ) -> list[RawSampleRecord]:
     """Quét toàn bộ shard `.tar` hợp lệ trong thư mục thô ViCocktail."""
     if not raw_dir.exists():
@@ -416,12 +430,18 @@ def scan_vicocktail_records(
                 repo_root=repo_root,
                 fps=fps,
                 lowercase=lowercase,
+                strip_punctuation=strip_punctuation,
             )
         )
     return records
 
 
-def parse_grid_align_file(align_path: Path, *, lowercase: bool = True) -> tuple[str, int | None]:
+def parse_grid_align_file(
+    align_path: Path,
+    *,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+) -> tuple[str, int | None]:
     """Đọc tệp `.align` của GRID, lọc token `sil`/`sp` và suy ra `num_frames` tại 25 FPS."""
     lines = align_path.read_text(encoding="utf-8", errors="replace").splitlines()
     words: list[str] = []
@@ -443,7 +463,11 @@ def parse_grid_align_file(align_path: Path, *, lowercase: bool = True) -> tuple[
             continue
         words.append(token)
 
-    transcript = normalize_transcript(" ".join(words), lowercase=lowercase)
+    transcript = normalize_transcript(
+        " ".join(words),
+        lowercase=lowercase,
+        strip_punctuation=strip_punctuation,
+    )
     num_frames = math.ceil(max_end / 1000.0) if max_end > 0 else None
     return transcript, num_frames
 
@@ -454,6 +478,7 @@ def scan_grid_records(
     repo_root: Path = REPO_ROOT,
     fps: float = DEFAULT_FPS,
     lowercase: bool = True,
+    strip_punctuation: bool = True,
     test_speakers: set[str] | None = None,
 ) -> list[RawSampleRecord]:
     """Quét dữ liệu GRID (hỗ trợ cả `<spk>/video/.../*.mpg` và `<spk>/*.mpg`)."""
@@ -524,7 +549,11 @@ def scan_grid_records(
             error_type = "missing_transcript"
             error_detail = f"Missing .align transcript for {clip_id}"
         else:
-            transcript, num_frames = parse_grid_align_file(align_file, lowercase=lowercase)
+            transcript, num_frames = parse_grid_align_file(
+                align_file,
+                lowercase=lowercase,
+                strip_punctuation=strip_punctuation,
+            )
             if not transcript:
                 error_type = "empty_transcript"
                 error_detail = f"Empty transcript in {align_file.name}"
@@ -553,7 +582,12 @@ def scan_grid_records(
     return records
 
 
-def parse_lrs3_txt_file(txt_path: Path, *, lowercase: bool = True) -> tuple[str, int | None]:
+def parse_lrs3_txt_file(
+    txt_path: Path,
+    *,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+) -> tuple[str, int | None]:
     """Đọc tệp `.txt` của LRS3 (`Text:` và bảng `FRAME X Y W H`)."""
     lines = txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
     raw_text = ""
@@ -571,7 +605,11 @@ def parse_lrs3_txt_file(txt_path: Path, *, lowercase: bool = True) -> tuple[str,
             if len(parts) >= 5 and parts[0].isdigit():
                 frame_rows += 1
 
-    transcript = normalize_transcript(raw_text, lowercase=lowercase)
+    transcript = normalize_transcript(
+        raw_text,
+        lowercase=lowercase,
+        strip_punctuation=strip_punctuation,
+    )
     num_frames = frame_rows if frame_rows > 0 else None
     return transcript, num_frames
 
@@ -582,6 +620,7 @@ def scan_lrs3_records(
     repo_root: Path = REPO_ROOT,
     fps: float = DEFAULT_FPS,
     lowercase: bool = True,
+    strip_punctuation: bool = True,
 ) -> list[RawSampleRecord]:
     """Quét `trainval/` và `test/` của LRS3 (tuyệt đối bỏ qua `pretrain/`)."""
     if not raw_dir.exists():
@@ -635,7 +674,11 @@ def scan_lrs3_records(
                 error_type = "missing_transcript"
                 error_detail = f"Missing .txt transcript for {clip_id}"
             else:
-                transcript, num_frames = parse_lrs3_txt_file(txt_file, lowercase=lowercase)
+                transcript, num_frames = parse_lrs3_txt_file(
+                    txt_file,
+                    lowercase=lowercase,
+                    strip_punctuation=strip_punctuation,
+                )
                 if not transcript:
                     error_type = "empty_transcript"
                     error_detail = f"Missing or empty Text: line in {txt_file.name}"
