@@ -15,6 +15,7 @@ import importlib
 import json
 import tempfile
 import unicodedata
+import warnings
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -115,35 +116,13 @@ def _normalize_tokenizer_text(
     strip_punctuation: bool = True,
     collapse_whitespace: bool = True,
 ) -> str:
-    if not isinstance(text, str):
-        raise TypeError(f"Expected str text, got {type(text).__name__}")
-
-    if not normalize and not lowercase and not strip_punctuation and not collapse_whitespace:
-        return unicodedata.normalize("NFC", text)
-
-    if collapse_whitespace and (strip_punctuation or lowercase or normalize):
-        return normalize_text(
-            text,
-            lowercase=lowercase,
-            strip_punctuation=strip_punctuation,
-        )
-
-    normalized = unicodedata.normalize("NFC", text)
-    if strip_punctuation:
-        cleaned_chars: list[str] = []
-        for ch in normalized:
-            if ch in ("'", "’"):
-                continue
-            if unicodedata.category(ch).startswith("P"):
-                cleaned_chars.append(" ")
-            else:
-                cleaned_chars.append(ch)
-        normalized = "".join(cleaned_chars)
-    if collapse_whitespace:
-        normalized = " ".join(normalized.split())
-    if lowercase:
-        normalized = unicodedata.normalize("NFC", normalized.lower())
-    return normalized
+    del normalize  # Flag chuẩn hóa tổng được phân giải qua `_resolve_normalization_flags`.
+    return normalize_text(
+        text,
+        lowercase=lowercase,
+        strip_punctuation=strip_punctuation,
+        collapse_whitespace=collapse_whitespace,
+    )
 
 
 def _read_manifest_transcripts(
@@ -695,6 +674,24 @@ class SubwordTokenizer(BaseTokenizer):
             self._bos_id = int(proc.bos_id())
             self._eos_id = int(proc.eos_id())
             self._unk_id = int(proc.unk_id())
+            invalid_specials = [
+                (name, val)
+                for name, val in (
+                    ("pad_id", self._pad_id),
+                    ("bos_id", self._bos_id),
+                    ("eos_id", self._eos_id),
+                    ("unk_id", self._unk_id),
+                )
+                if val < 0
+            ]
+            if invalid_specials:
+                details = ", ".join(f"{name}={val}" for name, val in invalid_specials)
+                raise ValueError(
+                    f"SentencePiece model must define non-negative special token IDs "
+                    f"(pad_id >= 0, bos_id >= 0, eos_id >= 0, unk_id >= 0), got {details}. "
+                    "Hãy train SentencePiece có `--pad_id=0 --bos_id=1 --eos_id=2 --unk_id=3` "
+                    "hoặc tải qua tệp `.json` do `SubwordTokenizer.save()` tạo."
+                )
         else:
             if token_to_id is not None:
                 self.token_to_id, self.id_to_token = _validate_special_mapping(
@@ -792,12 +789,15 @@ class SubwordTokenizer(BaseTokenizer):
         if not normalized_texts:
             raise ValueError("Cannot build subword vocabulary from an empty text collection")
 
+        non_empty = [line for line in normalized_texts if line.strip()]
+        if not non_empty:
+            raise ValueError(
+                f"Cannot build {resolved_backend} subword vocabulary from empty normalized texts"
+            )
+
         if resolved_backend == "sentencepiece":
             spm = _import_sentencepiece()
             assert spm is not None
-            non_empty = [line for line in normalized_texts if line]
-            if not non_empty:
-                raise ValueError("Cannot train SentencePiece from empty normalized texts")
             with tempfile.TemporaryDirectory() as tmpdir:
                 prefix = Path(tmpdir) / "spm_tokenizer"
                 spm.SentencePieceTrainer.Train(
@@ -830,7 +830,7 @@ class SubwordTokenizer(BaseTokenizer):
             )
 
         ordered_tokens, merges = _train_pure_python_bpe(
-            normalized_texts,
+            non_empty,
             vocab_size=int(vocab_size),
             min_pair_freq=int(min_pair_freq),
             specials=SPECIAL_TOKENS,
@@ -1011,10 +1011,19 @@ class SubwordTokenizer(BaseTokenizer):
             raise FileNotFoundError(f"Tokenizer file not found: {source}")
 
         if source.suffix.lower() == ".model":
-            return cls(
+            tokenizer = cls(
                 backend="sentencepiece",
                 sp_model_bytes=source.read_bytes(),
             )
+            warnings.warn(
+                f"Loading raw SentencePiece model {source.name!r} does not store "
+                "`normalize`/`lowercase`/`strip_punctuation`/`collapse_whitespace` flags "
+                "(defaulting all to True). Khuyến nghị lưu và nạp qua tệp `.json` của "
+                "`SubwordTokenizer.save()` để bảo toàn cấu hình chuẩn hóa.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return tokenizer
 
         with source.open("r", encoding="utf-8-sig") as file:
             payload = json.load(file)

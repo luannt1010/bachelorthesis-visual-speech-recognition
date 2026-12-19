@@ -35,6 +35,26 @@ class TestEvalMetricsAndScript(unittest.TestCase):
         )
         self.assertEqual(normalize_text("It's fine."), "its fine")
 
+    def test_normalize_text_collapse_whitespace_flag(self):
+        nfd = "  Xin   CHA\u0300O,  Vie\u0323\u0302t   Nam!  "
+        self.assertEqual(
+            normalize_text(nfd, collapse_whitespace=False),
+            "  xin   chào   việt   nam   ",
+        )
+        self.assertEqual(
+            normalize_text(nfd, strip_punctuation=False, collapse_whitespace=False),
+            "  xin   chào,  việt   nam!  ",
+        )
+        self.assertEqual(
+            normalize_text(
+                "  Xin   CHA\u0300O  ",
+                lowercase=False,
+                strip_punctuation=False,
+                collapse_whitespace=False,
+            ),
+            "  Xin   CHÀO  ",
+        )
+
     def test_levenshtein_and_wer_cer_exact_counts(self):
         # 1 substitution ("cat"->"dog"), 1 deletion ("the"), 1 insertion ("very") -> N=4, WER=3/4
         counts = levenshtein_alignment(

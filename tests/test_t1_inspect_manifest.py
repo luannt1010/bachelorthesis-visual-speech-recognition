@@ -732,6 +732,173 @@ class TestT1InspectAndManifest(unittest.TestCase):
         self.assertNotIn("experiments/manifests/", protocol_text)
         self.assertNotIn("audit_voxmm_feasibility.py", protocol_text)
 
+    def test_committed_manifest_summary_and_vicocktail_yaml_filter_metadata(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        summary_path = repo_root / "data" / "manifests" / "manifest_summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            summary["filter_config"],
+            {
+                "min_duration_sec": 0.6,
+                "max_duration_sec": 8.0,
+                "filter_clean_transcript": True,
+                "preserve_test_tsv": True,
+            },
+        )
+        self.assertAlmostEqual(
+            summary["total_train_pool_hours"],
+            summary["splits"]["train_30h"]["duration_hr"],
+            places=4,
+        )
+        self.assertEqual(summary["inspect_summary"]["scope"], "pre_filter_raw_inspect")
+
+        cleaned = summary["cleaned_summary"]
+        self.assertEqual(cleaned["scope"], "post_filter_manifests")
+        self.assertEqual(cleaned["splits_included"], ["train_30h", "val", "test"])
+        self.assertEqual(
+            cleaned["num_samples"],
+            summary["splits"]["train_30h"]["num_samples"]
+            + summary["splits"]["val"]["num_samples"]
+            + summary["splits"]["test"]["num_samples"],
+        )
+        self.assertEqual(
+            cleaned["num_speakers"],
+            summary["splits"]["train_30h"]["num_speakers"]
+            + summary["splits"]["val"]["num_speakers"]
+            + summary["splits"]["test"]["num_speakers"],
+        )
+        self.assertAlmostEqual(
+            cleaned["duration_hr"],
+            round(
+                (
+                    summary["splits"]["train_30h"]["duration_sec"]
+                    + summary["splits"]["val"]["duration_sec"]
+                    + summary["splits"]["test"]["duration_sec"]
+                )
+                / 3600.0,
+                4,
+            ),
+            places=4,
+        )
+
+        for cfg_name in ("vicocktail_10h.yaml", "vicocktail_30h.yaml"):
+            cfg = yaml.safe_load(
+                (repo_root / "configs" / "data" / cfg_name).read_text(encoding="utf-8")
+            )
+            prep = cfg["preprocessing"]
+            self.assertEqual(prep["min_duration_sec"], 0.6)
+            self.assertEqual(prep["max_duration_sec"], 8.0)
+
+    def test_clean_existing_syncs_filter_config_pool_hours_and_cleaned_summary(self):
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo_root = tmp / "repo"
+            manifests_dir = repo_root / "data" / "manifests"
+            manifests_dir.mkdir(parents=True)
+
+            def _make_row(
+                clip_id: str,
+                spk: str,
+                num_frames: int,
+                transcript: str,
+                split: str,
+            ) -> dict[str, str]:
+                return {
+                    "id": clip_id,
+                    "video_path": f"data/raw/vicocktail/data/avvn-{split}-000000.tar::{clip_id}.video",
+                    "roi_path": f"data/processed/roi/vicocktail/{split}/{spk}/{clip_id}.npy",
+                    "num_frames": str(num_frames),
+                    "duration_sec": f"{num_frames / 25.0:.4f}",
+                    "speaker_id": spk,
+                    "transcript": transcript,
+                    "split": split,
+                }
+
+            clean_train = [
+                _make_row(f"tr{i:02d}", f"spk{i % 16:02d}", 50, "xin chào việt nam", "train")
+                for i in range(32)
+            ]
+            dirty_train = [
+                _make_row("tr_short", "spk16", 10, "xin chào", "train"),
+                _make_row("tr_garbage", "spk17", 50, "gút ta đờ sơ sét su kem phin", "train"),
+            ]
+            clean_val = [
+                _make_row("val00", "valspk0", 50, "tôi yêu tiếng việt", "val"),
+                _make_row("val_short", "valspk1", 10, "ngắn", "val"),
+            ]
+            original_test_rows = [
+                _make_row("ts00", "tsspk0", 50, 'xin chào, "việt nam"', "test"),
+            ]
+
+            def _write(path: Path, rows: list[dict[str, str]]) -> None:
+                with path.open("w", encoding="utf-8", newline="") as f:
+                    writer = csv.DictWriter(
+                        f,
+                        fieldnames=MANIFEST_COLUMNS,
+                        delimiter="\t",
+                        lineterminator="\n",
+                    )
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            _write(manifests_dir / "train_30h.tsv", clean_train + dirty_train)
+            _write(manifests_dir / "train_1h.tsv", clean_train[:20] + dirty_train)
+            _write(manifests_dir / "overfit_16.tsv", clean_train[:16])
+            _write(manifests_dir / "val.tsv", clean_val)
+            test_path = manifests_dir / "test.tsv"
+            _write(test_path, original_test_rows)
+            original_test_text = test_path.read_text(encoding="utf-8")
+
+            summary_path = manifests_dir / "manifest_summary.json"
+            summary_path.write_text(
+                json.dumps(
+                    {
+                        "dataset": "vicocktail",
+                        "total_train_pool_hours": 99.9999,
+                        "inspect_summary": {"total_scanned": 37, "valid_clips": 37},
+                        "splits": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rc = build_manifest.main(
+                [
+                    "--clean-existing",
+                    "--dataset",
+                    "vicocktail",
+                    "--out-dir",
+                    str(manifests_dir),
+                    "--repo-root",
+                    str(repo_root),
+                    "--min-duration-sec",
+                    "0.8",
+                    "--max-duration-sec",
+                    "7.5",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(test_path.read_text(encoding="utf-8"), original_test_text)
+
+            updated = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                updated["filter_config"],
+                {
+                    "min_duration_sec": 0.8,
+                    "max_duration_sec": 7.5,
+                    "filter_clean_transcript": True,
+                    "preserve_test_tsv": True,
+                },
+            )
+            self.assertEqual(
+                updated["total_train_pool_hours"],
+                updated["splits"]["train_30h"]["duration_hr"],
+            )
+            self.assertEqual(updated["inspect_summary"]["scope"], "pre_filter_raw_inspect")
+            self.assertEqual(updated["cleaned_summary"]["splits_included"], ["train_30h", "val", "test"])
+            self.assertEqual(updated["cleaned_summary"]["num_samples"], 32 + 1 + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

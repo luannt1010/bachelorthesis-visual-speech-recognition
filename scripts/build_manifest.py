@@ -41,6 +41,7 @@ from src.data.sources import (
     MANIFEST_COLUMNS,
     VALID_SPLITS,
     RawSampleRecord,
+    build_cleaned_manifest_summary,
     is_valid_clip_id,
     read_manifest_tsv,
     safe_filename_component,
@@ -828,6 +829,18 @@ def build_manifests_from_records(
         strict_proper_subsets=strict_flag,
     )
 
+    splits_summary = {
+        name: {
+            "num_samples": len(rows),
+            "num_speakers": len({r.speaker_id for r in rows}),
+            "total_frames": sum(r.num_frames for r in rows),
+            "duration_sec": round(sum(r.duration_sec for r in rows), 2),
+            "duration_hr": round(sum(r.duration_sec for r in rows) / 3600.0, 4),
+        }
+        for name, rows in manifests.items()
+    }
+    inspect_summary_annotated = dict(inspect_summary)
+    inspect_summary_annotated["scope"] = "pre_filter_raw_inspect"
     summary = {
         "dataset": dataset,
         "seed": seed,
@@ -837,19 +850,17 @@ def build_manifests_from_records(
         "min_duration_sec": float(min_duration_sec),
         "max_duration_sec": float(max_duration_sec),
         "filter_clean_transcript": use_clean_filter,
-        "filter_stats": filter_stats,
-        "inspect_summary": inspect_summary,
-        "dropped_errors": len(error_rows),
-        "splits": {
-            name: {
-                "num_samples": len(rows),
-                "num_speakers": len({r.speaker_id for r in rows}),
-                "total_frames": sum(r.num_frames for r in rows),
-                "duration_sec": round(sum(r.duration_sec for r in rows), 2),
-                "duration_hr": round(sum(r.duration_sec for r in rows) / 3600.0, 4),
-            }
-            for name, rows in manifests.items()
+        "filter_config": {
+            "min_duration_sec": float(min_duration_sec),
+            "max_duration_sec": float(max_duration_sec),
+            "filter_clean_transcript": bool(use_clean_filter),
+            "preserve_test_tsv": bool(preserve_test),
         },
+        "filter_stats": filter_stats,
+        "inspect_summary": inspect_summary_annotated,
+        "cleaned_summary": build_cleaned_manifest_summary(splits_summary),
+        "dropped_errors": len(error_rows),
+        "splits": splits_summary,
     }
     return manifests, summary
 
@@ -982,7 +993,25 @@ def clean_existing_manifests(
     all_tsvs = [manifest_dir / f"{name}.tsv" for name in cleaned_manifests]
     if test_path.is_file():
         all_tsvs.append(test_path)
-    update_manifest_summary_file(manifest_dir, all_tsvs, create_if_missing=True)
+    largest_tier = present_tiers[0]
+    largest_train_hours = round(
+        math.fsum(r.duration_sec for r in cleaned_manifests[largest_tier]) / 3600.0,
+        4,
+    )
+    update_manifest_summary_file(
+        manifest_dir,
+        all_tsvs,
+        create_if_missing=True,
+        filter_config={
+            "min_duration_sec": float(min_duration_sec),
+            "max_duration_sec": float(max_duration_sec),
+            "filter_clean_transcript": bool(filter_clean_transcript),
+            "preserve_test_tsv": True,
+        },
+        total_train_pool_hours=largest_train_hours,
+        inspect_scope="pre_filter_raw_inspect",
+        include_cleaned_summary=True,
+    )
     validate_manifest_consistency(
         all_tsvs,
         target_fps=DEFAULT_FPS,
@@ -1196,6 +1225,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             "duration_sec": round(sum(r.duration_sec for r in preserved_test_rows), 2),
             "duration_hr": round(sum(r.duration_sec for r in preserved_test_rows) / 3600.0, 4),
         }
+        summary["cleaned_summary"] = build_cleaned_manifest_summary(summary["splits"])
 
     written = write_manifests_bundle(out_dir, manifests, summary, skip_files=skip_files)
     validate_manifest_consistency(

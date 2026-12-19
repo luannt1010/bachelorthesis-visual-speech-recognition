@@ -793,11 +793,84 @@ def compute_manifest_split_stats(rows: Sequence[Mapping[str, Any]]) -> dict[str,
     }
 
 
+def select_largest_train_split(splits: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """Chọn tên split train lớn nhất (ưu tiên ngân sách giờ lớn nhất, ví dụ `train_30h`)."""
+    best_name: str | None = None
+    best_key: tuple[float, float, int] = (-1.0, -1.0, -1)
+    for name, info in splits.items():
+        if not name.startswith("train_"):
+            continue
+        hour_budget = -1.0
+        suffix = name.removeprefix("train_")
+        if suffix.endswith("h"):
+            try:
+                hour_budget = float(suffix[:-1])
+            except ValueError:
+                hour_budget = -1.0
+        duration_hr = float(info.get("duration_hr", 0.0))
+        num_samples = int(info.get("num_samples", 0))
+        key = (hour_budget, duration_hr, num_samples)
+        if key > best_key:
+            best_key = key
+            best_name = name
+    return best_name
+
+
+def build_cleaned_manifest_summary(
+    splits: Mapping[str, Mapping[str, Any]],
+    *,
+    rows_by_split: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Tổng hợp số mẫu, tổng giờ, số speaker sau lọc trên tập train lớn nhất, `val` và `test`."""
+    included_names: list[str] = []
+    largest_train = select_largest_train_split(splits)
+    if largest_train is not None:
+        included_names.append(largest_train)
+    for extra in ("val", "test"):
+        if extra in splits and extra not in included_names:
+            included_names.append(extra)
+
+    total_samples = sum(int(splits[name]["num_samples"]) for name in included_names)
+    total_frames = sum(int(splits[name].get("total_frames", 0)) for name in included_names)
+
+    if rows_by_split is not None and all(name in rows_by_split for name in included_names):
+        total_sec = math.fsum(
+            float(row["duration_sec"])
+            for name in included_names
+            for row in rows_by_split[name]
+        )
+        total_speakers = len(
+            {
+                str(row["speaker_id"]).strip()
+                for name in included_names
+                for row in rows_by_split[name]
+            }
+        )
+    else:
+        total_sec = math.fsum(float(splits[name]["duration_sec"]) for name in included_names)
+        total_speakers = sum(int(splits[name]["num_speakers"]) for name in included_names)
+
+    return {
+        "scope": "post_filter_manifests",
+        "splits_included": included_names,
+        "num_samples": int(total_samples),
+        "num_speakers": int(total_speakers),
+        "total_frames": int(total_frames),
+        "duration_sec": round(total_sec, 2),
+        "duration_hr": round(total_sec / 3600.0, 4),
+        "splits": {name: dict(splits[name]) for name in included_names},
+    }
+
+
 def update_manifest_summary_file(
     manifest_dir: Path,
     manifest_files: Sequence[Path] | None = None,
     *,
     create_if_missing: bool = False,
+    filter_config: Mapping[str, Any] | None = None,
+    total_train_pool_hours: float | None = None,
+    inspect_scope: str | None = None,
+    include_cleaned_summary: bool | None = None,
 ) -> Path | None:
     """Cập nhật `manifest_summary.json` từ các tệp `.tsv` thực tế trong `manifest_dir`."""
     summary_path = (manifest_dir / "manifest_summary.json").resolve()
@@ -831,16 +904,50 @@ def update_manifest_summary_file(
 
     new_splits: dict[str, Any] = {}
     new_files: dict[str, str] = {}
+    rows_by_split: dict[str, list[dict[str, str]]] = {}
     for name in ordered_names:
         tsv_path = by_stem.get(name) or (manifest_dir / f"{name}.tsv").resolve()
         if not _is_8col_manifest_tsv(tsv_path):
             continue
         _, rows = read_manifest_tsv(tsv_path)
+        rows_by_split[name] = rows
         new_splits[name] = compute_manifest_split_stats(rows)
         new_files[name] = tsv_path.name
 
     payload["splits"] = new_splits
     payload["files"] = new_files
+
+    if filter_config is not None:
+        payload["filter_config"] = dict(filter_config)
+
+    has_filter_meta = (
+        filter_config is not None
+        or "filter_config" in payload
+        or "cleaned_summary" in payload
+    )
+    largest_train = select_largest_train_split(new_splits)
+    if total_train_pool_hours is not None:
+        payload["total_train_pool_hours"] = round(float(total_train_pool_hours), 4)
+    elif has_filter_meta and largest_train is not None:
+        payload["total_train_pool_hours"] = float(new_splits[largest_train]["duration_hr"])
+
+    if isinstance(payload.get("inspect_summary"), dict):
+        if inspect_scope is not None:
+            payload["inspect_summary"]["scope"] = str(inspect_scope)
+        elif has_filter_meta and "scope" not in payload["inspect_summary"]:
+            payload["inspect_summary"]["scope"] = "pre_filter_raw_inspect"
+
+    should_write_cleaned = (
+        bool(include_cleaned_summary)
+        if include_cleaned_summary is not None
+        else has_filter_meta
+    )
+    if should_write_cleaned and new_splits:
+        payload["cleaned_summary"] = build_cleaned_manifest_summary(
+            new_splits,
+            rows_by_split=rows_by_split,
+        )
+
     tmp_path = summary_path.with_suffix(".tmp")
     tmp_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",

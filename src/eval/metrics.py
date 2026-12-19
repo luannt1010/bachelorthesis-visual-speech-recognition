@@ -43,6 +43,7 @@ def normalize_text(
     *,
     lowercase: bool = True,
     strip_punctuation: bool = True,
+    collapse_whitespace: bool = True,
 ) -> str:
     """Chuẩn hóa văn bản NFC, bảo toàn dấu tiếng Việt, gọn khoảng trắng và hạ chữ thường."""
     if not isinstance(text, str):
@@ -62,7 +63,9 @@ def normalize_text(
 
     if lowercase:
         normalized = unicodedata.normalize("NFC", normalized.lower())
-    return " ".join(normalized.split())
+    if collapse_whitespace:
+        return " ".join(normalized.split())
+    return normalized
 
 
 def strip_vietnamese_tones(text: str) -> str:

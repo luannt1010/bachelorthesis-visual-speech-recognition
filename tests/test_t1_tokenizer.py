@@ -258,6 +258,77 @@ class TestSubwordTokenizer(unittest.TestCase):
                     backend="sentencepiece",
                 )
 
+    def test_tokenizer_shares_normalize_text_collapse_whitespace_and_rejects_empty_bpe(self):
+        noisy = "  Xin   CHA\u0300O,  Vie\u0323\u0302t!  "
+        char_tok = CharTokenizer.build_from_texts(["xin chào việt nam"], collapse_whitespace=False)
+        sub_tok = SubwordTokenizer.build_from_texts(
+            ["xin chào việt nam", "xin chào mọi người"],
+            vocab_size=64,
+            backend="bpe",
+            collapse_whitespace=False,
+        )
+        expected = normalize_text(noisy, collapse_whitespace=False)
+        self.assertEqual(char_tok.normalize(noisy), expected)
+        self.assertEqual(sub_tok.normalize(noisy), expected)
+
+        for empty_corpus in (["", "   ", "..."], ["!!!", "  \t  "]):
+            with self.assertRaises(ValueError):
+                SubwordTokenizer.build_from_texts(empty_corpus, vocab_size=64, backend="bpe")
+
+    def test_load_raw_sentencepiece_model_checks_special_ids_and_warns(self):
+        class _FakeProcessor:
+            pad_value = 0
+            bos_value = 1
+            eos_value = 2
+            unk_value = 3
+            pieces = ("<PAD>", "<BOS>", "<EOS>", "<UNK>", "▁xin", "▁chào")
+
+            def LoadFromSerializedProto(self, _data: bytes) -> None:
+                return None
+
+            def GetPieceSize(self) -> int:
+                return len(self.pieces)
+
+            def IdToPiece(self, idx: int) -> str:
+                return self.pieces[idx]
+
+            def pad_id(self) -> int:
+                return self.pad_value
+
+            def bos_id(self) -> int:
+                return self.bos_value
+
+            def eos_id(self) -> int:
+                return self.eos_value
+
+            def unk_id(self) -> int:
+                return self.unk_value
+
+        class _FakeSPModule:
+            SentencePieceProcessor = _FakeProcessor
+
+        with TemporaryDirectory() as tmpdir:
+            model_path = Path(tmpdir) / "raw.model"
+            model_path.write_bytes(b"fake-spm-proto")
+
+            with patch.dict(sys.modules, {"sentencepiece": _FakeSPModule}):
+                _FakeProcessor.pad_value = -1
+                with self.assertRaisesRegex(ValueError, "pad_id"):
+                    SubwordTokenizer.load(model_path)
+
+                _FakeProcessor.pad_value = 0
+                _FakeProcessor.bos_value = -1
+                with self.assertRaisesRegex(ValueError, "bos_id"):
+                    SubwordTokenizer.load(model_path)
+
+                _FakeProcessor.bos_value = 1
+                with self.assertWarnsRegex(UserWarning, r"normalize.*lowercase|json"):
+                    loaded = SubwordTokenizer.load(model_path)
+                self.assertEqual(loaded.backend, "sentencepiece")
+                self.assertEqual(loaded.pad_id, 0)
+                self.assertTrue(loaded.normalize_enabled)
+                self.assertTrue(loaded.lowercase)
+
 
 if __name__ == "__main__":
     unittest.main()
