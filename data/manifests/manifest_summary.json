@@ -8,7 +8,7 @@
     30.0
   ],
   "strict_proper_subsets": true,
-  "total_train_pool_hours": 36.2929,
+  "total_train_pool_hours": 19.4725,
   "inspect_summary": {
     "total_scanned": 28756,
     "valid_clips": 28756,
@@ -28,51 +28,52 @@
         "duration_hr": 1.8571
       }
     },
-    "verify_decode": false
+    "verify_decode": false,
+    "scope": "pre_filter_raw_inspect"
   },
   "dropped_errors": 0,
   "splits": {
     "train_30h": {
-      "num_samples": 21060,
-      "num_speakers": 382,
-      "total_frames": 2702310,
-      "duration_sec": 108092.4,
-      "duration_hr": 30.0257
+      "num_samples": 16908,
+      "num_speakers": 369,
+      "total_frames": 1752523,
+      "duration_sec": 70100.92,
+      "duration_hr": 19.4725
     },
     "train_10h": {
-      "num_samples": 7160,
-      "num_speakers": 382,
-      "total_frames": 902320,
-      "duration_sec": 36092.8,
-      "duration_hr": 10.0258
+      "num_samples": 5785,
+      "num_speakers": 369,
+      "total_frames": 589433,
+      "duration_sec": 23577.32,
+      "duration_hr": 6.5493
     },
     "train_5h": {
-      "num_samples": 3682,
-      "num_speakers": 382,
-      "total_frames": 452350,
-      "duration_sec": 18094.0,
-      "duration_hr": 5.0261
+      "num_samples": 2964,
+      "num_speakers": 369,
+      "total_frames": 291954,
+      "duration_sec": 11678.16,
+      "duration_hr": 3.2439
     },
     "train_1h": {
-      "num_samples": 839,
-      "num_speakers": 382,
-      "total_frames": 90517,
-      "duration_sec": 3620.68,
-      "duration_hr": 1.0057
+      "num_samples": 713,
+      "num_speakers": 360,
+      "total_frames": 65251,
+      "duration_sec": 2610.04,
+      "duration_hr": 0.725
     },
     "overfit_16": {
       "num_samples": 16,
       "num_speakers": 16,
-      "total_frames": 1293,
-      "duration_sec": 51.72,
-      "duration_hr": 0.0144
+      "total_frames": 1063,
+      "duration_sec": 42.52,
+      "duration_hr": 0.0118
     },
     "val": {
-      "num_samples": 1341,
-      "num_speakers": 26,
-      "total_frames": 185014,
-      "duration_sec": 7400.56,
-      "duration_hr": 2.0557
+      "num_samples": 1066,
+      "num_speakers": 24,
+      "total_frames": 121120,
+      "duration_sec": 4844.8,
+      "duration_hr": 1.3458
     },
     "test": {
       "num_samples": 1167,
@@ -90,5 +91,47 @@
     "overfit_16": "overfit_16.tsv",
     "val": "val.tsv",
     "test": "test.tsv"
+  },
+  "filter_config": {
+    "min_duration_sec": 0.6,
+    "max_duration_sec": 8.0,
+    "filter_clean_transcript": true,
+    "preserve_test_tsv": true
+  },
+  "cleaned_summary": {
+    "scope": "post_filter_manifests",
+    "splits_included": [
+      "train_30h",
+      "val",
+      "test"
+    ],
+    "num_samples": 19141,
+    "num_speakers": 413,
+    "total_frames": 2043721,
+    "duration_sec": 81748.84,
+    "duration_hr": 22.708,
+    "splits": {
+      "train_30h": {
+        "num_samples": 16908,
+        "num_speakers": 369,
+        "total_frames": 1752523,
+        "duration_sec": 70100.92,
+        "duration_hr": 19.4725
+      },
+      "val": {
+        "num_samples": 1066,
+        "num_speakers": 24,
+        "total_frames": 121120,
+        "duration_sec": 4844.8,
+        "duration_hr": 1.3458
+      },
+      "test": {
+        "num_samples": 1167,
+        "num_speakers": 20,
+        "total_frames": 170078,
+        "duration_sec": 6803.12,
+        "duration_hr": 1.8898
+      }
+    }
   }
 }

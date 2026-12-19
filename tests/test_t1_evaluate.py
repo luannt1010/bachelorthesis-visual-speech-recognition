@@ -12,9 +12,14 @@ from scripts.evaluate import main as evaluate_cli_main
 from src.eval.metrics import (
     compute_cer,
     compute_corpus_metrics,
+    compute_length_ratio,
+    compute_repetition_rate,
+    compute_vietnamese_diacritic_metrics,
     compute_wer,
     levenshtein_alignment,
     normalize_text,
+    strip_all_vietnamese_diacritics,
+    strip_vietnamese_tones,
 )
 from src.utils.io import read_json, read_jsonl, write_json, write_jsonl
 
@@ -29,6 +34,26 @@ class TestEvalMetricsAndScript(unittest.TestCase):
             "độc lập tự do hạnh phúc",
         )
         self.assertEqual(normalize_text("It's fine."), "its fine")
+
+    def test_normalize_text_collapse_whitespace_flag(self):
+        nfd = "  Xin   CHA\u0300O,  Vie\u0323\u0302t   Nam!  "
+        self.assertEqual(
+            normalize_text(nfd, collapse_whitespace=False),
+            "  xin   chào   việt   nam   ",
+        )
+        self.assertEqual(
+            normalize_text(nfd, strip_punctuation=False, collapse_whitespace=False),
+            "  xin   chào,  việt   nam!  ",
+        )
+        self.assertEqual(
+            normalize_text(
+                "  Xin   CHA\u0300O  ",
+                lowercase=False,
+                strip_punctuation=False,
+                collapse_whitespace=False,
+            ),
+            "  Xin   CHÀO  ",
+        )
 
     def test_levenshtein_and_wer_cer_exact_counts(self):
         # 1 substitution ("cat"->"dog"), 1 deletion ("the"), 1 insertion ("very") -> N=4, WER=3/4
@@ -354,6 +379,93 @@ class TestEvalMetricsAndScript(unittest.TestCase):
             b0_row = aggregate_benchmark.read_run(b0_dir, "val")
             b1_row = aggregate_benchmark.read_run(b1_dir, "val")
             self.assertEqual(b0_row["eval_set"], b1_row["eval_set"])
+
+    def test_repetition_rate_and_length_ratio_metrics(self):
+        clean_preds = [
+            "xin chào việt nam hôm nay trời đẹp",
+            "tôi thấy cái này và cái kia khác nhau",
+        ]
+        clean_rep = compute_repetition_rate(clean_preds)
+        self.assertEqual(clean_rep["repetition_rate"], 0.0)
+        self.assertEqual(clean_rep["repeated_token_ratio"], 0.0)
+
+        hallucinated = [
+            "xin xin xin",  # unigram repeat
+            "nhà nước nhà nước",  # bigram repeat
+            "tôi không biết tôi không biết",  # trigram repeat
+            "câu bình thường hoàn toàn sạch",
+        ]
+        rep = compute_repetition_rate(hallucinated)
+        self.assertAlmostEqual(rep["repetition_rate"], 0.75)
+        self.assertGreater(rep["repeated_token_ratio"], 0.3)
+
+        lr = compute_length_ratio(
+            ["xin chào bạn", "hà nội"],
+            ["xin chào bạn ơi ơi", "hà"],
+        )
+        # pred words = 5 + 1 = 6, ref words = 3 + 2 = 5 -> 6/5 = 1.2
+        self.assertAlmostEqual(lr["len_ratio"], 1.2)
+        self.assertGreater(lr["char_len_ratio"], 1.0)
+        zero_lr = compute_length_ratio(["", ""], ["", ""])
+        self.assertEqual(zero_lr["len_ratio"], 0.0)
+        self.assertEqual(zero_lr["char_len_ratio"], 0.0)
+
+    def test_vietnamese_tone_and_diacritic_stripping_and_error_decomposition(self):
+        # CHỈ loại bỏ 5 dấu thanh; giữ nguyên tuyệt đối ă, â, ê, ô, ơ, ư, đ.
+        sample = "ă ằ ắ ẳ ẵ ặ â ầ ấ ẩ ẫ ậ ê ề ế ể ễ ệ ô ồ ố ổ ỗ ộ ơ ờ ớ ở ỡ ợ ư ừ ứ ử ữ ự đ"
+        stripped_tones = strip_vietnamese_tones(sample)
+        for ch in ("ă", "â", "ê", "ô", "ơ", "ư", "đ"):
+            self.assertIn(ch, stripped_tones)
+        self.assertEqual(
+            set(stripped_tones.split()),
+            {"ă", "â", "ê", "ô", "ơ", "ư", "đ"},
+        )
+        # NFD decomposed input also stays NFC without losing vowel/đ marks.
+        self.assertEqual(strip_vietnamese_tones("Vie\u0323\u0302t Đă\u0301k"), "Viêt Đăk")
+        self.assertEqual(strip_all_vietnamese_diacritics("Việt Đắk ươ"), "Viet Dak uo")
+
+        # Kiểm chứng tone_error_rate căn chỉnh mức từ, không đánh lộn lỗi phụ âm/vần.
+        # Pair 1: "xin chào bạn" vs "xin chao bạn" -> 3 base matches ("xin","chao","ban"), 1 tone error ("chào"->"chao")
+        # Pair 2: "đường phố" vs "phương phố" -> "đường" vs "phương" không khớp phần nền -> chỉ "phố" khớp (0 lỗi thanh)
+        diac = compute_vietnamese_diacritic_metrics(
+            ["xin chào bạn", "đường phố"],
+            ["xin chao bạn", "phương phố"],
+        )
+        self.assertEqual(diac["matched_base_words"], 4)
+        self.assertEqual(diac["tone_errors"], 1)
+        self.assertAlmostEqual(diac["tone_error_rate"], 0.25)
+        self.assertGreater(diac["tone_cer_delta"], 0.0)
+        self.assertGreaterEqual(diac["diacritic_cer_delta"], diac["tone_cer_delta"])
+
+        # Tích hợp đầy đủ vào compute_corpus_metrics & eval_report.json mà không mất khóa cũ.
+        summary, _ = compute_corpus_metrics(
+            [
+                {"id": "c1", "ref": "xin chào việt nam", "hyp": "xin chao việt nam"},
+                {"id": "c2", "ref": "hà nội đẹp", "hyp": "hà nội hà nội"},
+            ]
+        )
+        for key in (
+            "wer",
+            "cer",
+            "s",
+            "d",
+            "i",
+            "n",
+            "word_errors",
+            "char_errors",
+            "repetition_rate",
+            "repeated_token_ratio",
+            "len_ratio",
+            "char_len_ratio",
+            "base_char_cer",
+            "tone_cer_delta",
+            "no_diacritic_cer",
+            "diacritic_cer_delta",
+            "tone_error_rate",
+        ):
+            self.assertIn(key, summary)
+        self.assertAlmostEqual(summary["repetition_rate"], 0.5)
+        self.assertGreater(summary["tone_error_rate"], 0.0)
 
 
 if __name__ == "__main__":
