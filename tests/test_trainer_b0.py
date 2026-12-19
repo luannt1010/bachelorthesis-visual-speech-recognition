@@ -257,6 +257,45 @@ class TestConfigAndTrainerB0(unittest.TestCase):
                     self.assertIsNotNone(summary["history"][0]["val_cer"])
                     self.assertIn("lr", summary["history"][0])
 
+    def test_ctc_loss_mixed_empty_and_non_empty_batch_and_invalid_select_best_by(self):
+        model = build_vsr_seq2seq(
+            tiny_b0_cfg("gru"),
+            vocab_size=VOCAB_SIZE,
+            pad_id=PAD_ID,
+            bos_id=BOS_ID,
+            eos_id=EOS_ID,
+        )
+        with TemporaryDirectory() as tmpdir:
+            with self.assertRaises(ValueError):
+                VSRTrainer(
+                    model=model,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                    run_dir=Path(tmpdir) / "bad_metric",
+                    train_cfg=TrainConfig(select_best_by="unknown_metric", device="cpu"),
+                )
+
+            trainer = VSRTrainer(
+                model=model,
+                pad_id=PAD_ID,
+                bos_id=BOS_ID,
+                eos_id=EOS_ID,
+                run_dir=Path(tmpdir) / "mixed_ctc",
+                train_cfg=TrainConfig(ctc_weight=0.3, device="cpu"),
+            )
+            ctc_logits = torch.randn(2, 6, VOCAB_SIZE, requires_grad=True)
+            enc_mask = torch.ones((2, 6), dtype=torch.bool)
+            # Sample 0 has valid tokens; Sample 1 is empty (only EOS/PAD).
+            tgt_out = torch.tensor(
+                [[4, 5, EOS_ID, PAD_ID], [EOS_ID, PAD_ID, PAD_ID, PAD_ID]],
+                dtype=torch.long,
+            )
+            loss = trainer._compute_ctc_loss(ctc_logits, enc_mask, tgt_out)
+            self.assertTrue(torch.isfinite(loss).item())
+            loss.backward()
+            self.assertIsNotNone(ctc_logits.grad)
+
 
 if __name__ == "__main__":
     unittest.main()

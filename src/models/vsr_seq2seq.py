@@ -130,18 +130,44 @@ class VSRSeq2Seq(nn.Module):
         blank_id: int = 0,
         pad_id: int = 0,
         eos_id: int = 2,
+        bos_id: int = 1,
     ) -> torch.Tensor:
-        """Giải mã tham lam trên nhánh CTC: gộp token lặp liên tiếp và bỏ ``blank_id``."""
+        """Giải mã tham lam trên nhánh CTC: mask ``bos_id``/``eos_id``, gộp lặp và bỏ blank."""
         _, enc_mask, ctc_logits = self.encode_with_ctc(videos, video_lens)
-        pred_tokens = ctc_logits.argmax(dim=-1)  # (B, T')
+        return self.ctc_greedy_decode_from_logits(
+            ctc_logits,
+            enc_mask,
+            blank_id=blank_id,
+            pad_id=pad_id,
+            eos_id=eos_id,
+            bos_id=bos_id,
+        )
+
+    @staticmethod
+    def ctc_greedy_decode_from_logits(
+        ctc_logits: torch.Tensor,
+        enc_mask: torch.Tensor,
+        blank_id: int = 0,
+        pad_id: int = 0,
+        eos_id: int = 2,
+        bos_id: int = 1,
+    ) -> torch.Tensor:
+        """Giải mã tham lam trực tiếp từ ``ctc_logits`` (tái sử dụng output encoder)."""
+        masked_logits = ctc_logits.clone()
+        vocab_size = masked_logits.size(-1)
+        for special_id in (bos_id, eos_id):
+            if 0 <= special_id < vocab_size:
+                masked_logits[..., special_id] = float("-inf")
+        pred_tokens = masked_logits.argmax(dim=-1)  # (B, T')
         enc_lens = enc_mask.sum(dim=1).tolist()
+        skip_ids = {blank_id, pad_id, bos_id, eos_id}
 
         decoded_seqs: list[list[int]] = []
         for b_idx, seq_len in enumerate(enc_lens):
             prev = None
             seq: list[int] = []
             for tok in pred_tokens[b_idx, : int(seq_len)].tolist():
-                if tok != prev and tok != blank_id:
+                if tok != prev and tok not in skip_ids:
                     seq.append(tok)
                 prev = tok
             seq.append(eos_id)
@@ -152,12 +178,12 @@ class VSRSeq2Seq(nn.Module):
             (len(decoded_seqs), max_out),
             pad_id,
             dtype=torch.long,
-            device=videos.device,
+            device=ctc_logits.device,
         )
         for b_idx, seq in enumerate(decoded_seqs):
             if seq:
                 out[b_idx, : len(seq)] = torch.tensor(
-                    seq, dtype=torch.long, device=videos.device
+                    seq, dtype=torch.long, device=ctc_logits.device
                 )
         return out
 
@@ -191,7 +217,31 @@ def build_frontend(cfg: Mapping[str, Any]) -> nn.Module:
     if frontend_type == "video_vit":
         from src.models.frontend.video_vit import VideoViTFrontend
 
-        kwargs = {k: v for k, v in cfg.items() if k != "type"}
+        allowed_keys = {
+            "in_channels",
+            "img_size",
+            "patch_size",
+            "tubelet_size",
+            "temporal_stride",
+            "embed_dim",
+            "out_dim",
+            "num_layers",
+            "num_heads",
+            "mlp_ratio",
+            "dropout",
+            "pool",
+            "pretrained_name",
+            "pretrained_path",
+            "freeze_warmup_epochs",
+            "unfreeze_layers_per_epoch",
+            "unfreeze_step_epochs",
+        }
+        unknown_keys = sorted(set(cfg.keys()) - allowed_keys - {"type"})
+        if unknown_keys:
+            raise ValueError(
+                f"Unsupported video_vit frontend config keys: {unknown_keys}"
+            )
+        kwargs = {k: v for k, v in cfg.items() if k in allowed_keys}
         return VideoViTFrontend(**kwargs)
     raise ValueError(f"Unsupported frontend type: {frontend_type!r}")
 

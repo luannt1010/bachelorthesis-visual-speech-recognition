@@ -121,6 +121,11 @@ class VideoViTFrontend(nn.Module):
             raise ValueError(f"pool must be 'cls' or 'mean', got {pool!r}")
         if freeze_warmup_epochs < 0:
             raise ValueError("freeze_warmup_epochs must be >= 0")
+        if freeze_warmup_epochs > 0 and pretrained_name is None and pretrained_path is None:
+            raise ValueError(
+                "freeze_warmup_epochs > 0 requires pretrained_name or pretrained_path "
+                "to avoid freezing a randomly initialized ViT"
+            )
 
         self.in_channels = in_channels
         self.img_size = img_size
@@ -290,6 +295,12 @@ class VideoViTFrontend(nn.Module):
 
         own_state = self.state_dict()
         adapted: dict[str, torch.Tensor] = {}
+        hf_qkv_buf: dict[int, dict[str, torch.Tensor]] = {}
+
+        def _put_if_match(dst_key: str, tensor: torch.Tensor) -> None:
+            if dst_key in own_state and own_state[dst_key].shape == tensor.shape:
+                adapted[dst_key] = tensor
+
         for k, v in raw_state.items():
             if not isinstance(v, torch.Tensor):
                 continue
@@ -297,14 +308,21 @@ class VideoViTFrontend(nn.Module):
             if clean_k in own_state and own_state[clean_k].shape == v.shape:
                 adapted[clean_k] = v
                 continue
-            if clean_k in ("tubelet_embed.weight", "patch_embed.proj.weight"):
+            if clean_k in (
+                "tubelet_embed.weight",
+                "patch_embed.proj.weight",
+                "embeddings.patch_embeddings.projection.weight",
+            ):
                 w = _adapt_patch_weight(v, tuple(self.tubelet_embed.weight.shape))
                 if w is not None:
                     adapted["tubelet_embed.weight"] = w
-            elif clean_k in ("tubelet_embed.bias", "patch_embed.proj.bias"):
-                if v.shape == self.tubelet_embed.bias.shape:
-                    adapted["tubelet_embed.bias"] = v
-            elif clean_k == "pos_embed":
+            elif clean_k in (
+                "tubelet_embed.bias",
+                "patch_embed.proj.bias",
+                "embeddings.patch_embeddings.projection.bias",
+            ):
+                _put_if_match("tubelet_embed.bias", v)
+            elif clean_k in ("pos_embed", "embeddings.position_embeddings"):
                 patch_pos, cls_pos = _adapt_pos_embed(
                     v, self.pos_embed.shape[1], self.embed_dim
                 )
@@ -312,10 +330,83 @@ class VideoViTFrontend(nn.Module):
                     adapted["pos_embed"] = patch_pos
                 if cls_pos is not None and self.cls_pos_embed is not None:
                     adapted["cls_pos_embed"] = cls_pos
+            elif clean_k == "embeddings.cls_token":
+                _put_if_match("cls_token", v)
+            elif clean_k == "layernorm.weight":
+                _put_if_match("norm.weight", v)
+            elif clean_k == "layernorm.bias":
+                _put_if_match("norm.bias", v)
+            elif clean_k.startswith("blocks."):
+                # timm ViT: blocks.{i}.* -> encoder.layers.{i}.*
+                parts = clean_k.split(".", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    prefix = f"encoder.layers.{parts[1]}"
+                    suffix = parts[2]
+                    timm_map = {
+                        "norm1.weight": f"{prefix}.norm1.weight",
+                        "norm1.bias": f"{prefix}.norm1.bias",
+                        "norm2.weight": f"{prefix}.norm2.weight",
+                        "norm2.bias": f"{prefix}.norm2.bias",
+                        "attn.qkv.weight": f"{prefix}.self_attn.in_proj_weight",
+                        "attn.qkv.bias": f"{prefix}.self_attn.in_proj_bias",
+                        "attn.proj.weight": f"{prefix}.self_attn.out_proj.weight",
+                        "attn.proj.bias": f"{prefix}.self_attn.out_proj.bias",
+                        "mlp.fc1.weight": f"{prefix}.linear1.weight",
+                        "mlp.fc1.bias": f"{prefix}.linear1.bias",
+                        "mlp.fc2.weight": f"{prefix}.linear2.weight",
+                        "mlp.fc2.bias": f"{prefix}.linear2.bias",
+                    }
+                    if suffix in timm_map:
+                        _put_if_match(timm_map[suffix], v)
+            elif clean_k.startswith("encoder.layer."):
+                # HuggingFace ViT / VideoMAE: encoder.layer.{i}.* -> encoder.layers.{i}.*
+                parts = clean_k.split(".", 3)
+                if len(parts) == 4 and parts[2].isdigit():
+                    layer_idx = int(parts[2])
+                    prefix = f"encoder.layers.{layer_idx}"
+                    suffix = parts[3]
+                    hf_map = {
+                        "layernorm_before.weight": f"{prefix}.norm1.weight",
+                        "layernorm_before.bias": f"{prefix}.norm1.bias",
+                        "layernorm_after.weight": f"{prefix}.norm2.weight",
+                        "layernorm_after.bias": f"{prefix}.norm2.bias",
+                        "attention.output.dense.weight": f"{prefix}.self_attn.out_proj.weight",
+                        "attention.output.dense.bias": f"{prefix}.self_attn.out_proj.bias",
+                        "intermediate.dense.weight": f"{prefix}.linear1.weight",
+                        "intermediate.dense.bias": f"{prefix}.linear1.bias",
+                        "output.dense.weight": f"{prefix}.linear2.weight",
+                        "output.dense.bias": f"{prefix}.linear2.bias",
+                    }
+                    if suffix in hf_map:
+                        _put_if_match(hf_map[suffix], v)
+                    elif suffix.startswith("attention.attention."):
+                        hf_qkv_buf.setdefault(layer_idx, {})[suffix] = v
+
+        for layer_idx, qkv in hf_qkv_buf.items():
+            prefix = f"encoder.layers.{layer_idx}.self_attn"
+            q_w = qkv.get("attention.attention.query.weight")
+            k_w = qkv.get("attention.attention.key.weight")
+            v_w = qkv.get("attention.attention.value.weight")
+            if q_w is not None and k_w is not None and v_w is not None:
+                _put_if_match(f"{prefix}.in_proj_weight", torch.cat([q_w, k_w, v_w], dim=0))
+            q_b = qkv.get("attention.attention.query.bias")
+            k_b = qkv.get("attention.attention.key.bias")
+            v_b = qkv.get("attention.attention.value.bias")
+            if q_b is not None and k_b is not None and v_b is not None:
+                _put_if_match(f"{prefix}.in_proj_bias", torch.cat([q_b, k_b, v_b], dim=0))
+
+        encoder_keys_loaded = sum(1 for k in adapted if k.startswith("encoder.layers."))
+        if encoder_keys_loaded == 0:
+            raise ValueError(
+                "No pretrained Transformer encoder layers matched VideoViTFrontend "
+                f"(embed_dim={self.embed_dim}, num_layers={len(self.encoder.layers)}). "
+                "Check that the checkpoint architecture matches the config."
+            )
 
         missing, unexpected = self.load_state_dict(adapted, strict=False)
         return {
             "loaded_keys": len(adapted),
+            "encoder_keys_loaded": encoder_keys_loaded,
             "missing_keys": len(missing),
             "unexpected_keys": len(unexpected),
         }

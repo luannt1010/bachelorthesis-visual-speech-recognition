@@ -155,10 +155,23 @@ class TestVSRSeq2Seq(unittest.TestCase):
 
         model.eval()
         ctc_preds = model.ctc_greedy_decode(
-            self.videos, self.video_lens, blank_id=PAD_ID, pad_id=PAD_ID, eos_id=EOS_ID
+            self.videos, self.video_lens, blank_id=PAD_ID, pad_id=PAD_ID, eos_id=EOS_ID, bos_id=BOS_ID
         )
         self.assertEqual(ctc_preds.size(0), 2)
         self.assertGreaterEqual(ctc_preds.size(1), 1)
+
+        # Ensure bos_id and eos_id are never emitted mid-sequence by CTC greedy decode
+        forced_logits = torch.full((1, 4, VOCAB_SIZE), -10.0)
+        forced_logits[0, 0, BOS_ID] = 10.0
+        forced_logits[0, 1, 5] = 10.0
+        forced_logits[0, 2, EOS_ID] = 10.0
+        forced_logits[0, 3, 6] = 10.0
+        forced_mask = torch.ones((1, 4), dtype=torch.bool)
+        decoded = VSRSeq2Seq.ctc_greedy_decode_from_logits(
+            forced_logits, forced_mask, blank_id=PAD_ID, pad_id=PAD_ID, eos_id=EOS_ID, bos_id=BOS_ID
+        )
+        self.assertNotIn(BOS_ID, decoded[0].tolist())
+        self.assertEqual(decoded[0, -1].item(), EOS_ID)
 
 
 if __name__ == "__main__":

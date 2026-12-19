@@ -1,9 +1,18 @@
-# Cấu hình P1: Pretrained VideoViTFrontend -> ConformerEncoder -> RNNDecoder (T2-6, P2)
+# Cấu hình P1 (smoke-test / CI): VideoViTFrontend -> ConformerEncoder -> RNNDecoder (T2-6, P2)
+# LƯU Ý: Bản mặc định dưới đây dùng `init_source: scratch` và `freeze_warmup_epochs: 0`
+# để chạy kiểm thử/CI không cần tải checkpoint ngoài (không dùng cho benchmark P1 chính thức).
+# Khi chạy P1 pretrained thật, mở chú thích khối pretrained bên dưới (hoặc truyền qua config riêng):
+#   experiment.init_source: pretrained
+#   model.frontend.pretrained_name: vit_tiny_patch16_224
+#   model.frontend.embed_dim: 192
+#   model.frontend.num_layers: 12
+#   model.frontend.num_heads: 3
+#   model.frontend.freeze_warmup_epochs: 3
 experiment:
   name: p1_vit_conformer
   seed: 42
   deterministic: true
-  init_source: pretrained
+  init_source: scratch
   trained_data: vicocktail_1h
   runs_dir: runs
 
@@ -34,7 +43,7 @@ model:
     mlp_ratio: 4.0
     dropout: 0.1
     pool: cls
-    freeze_warmup_epochs: 3
+    freeze_warmup_epochs: 0
     unfreeze_layers_per_epoch: 1
     unfreeze_step_epochs: 1
   encoder:

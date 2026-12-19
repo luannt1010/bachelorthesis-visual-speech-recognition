@@ -63,11 +63,13 @@ class TrainConfig:
     scheduler_type: str = "cosine"
     early_stopping_patience: int = 0
     select_best_by: str = "val_cer"
+    val_max_decode_len: int | None = None
     show_progress: bool = False
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "TrainConfig":
         grad_clip = data.get("grad_clip_norm", 5.0)
+        raw_val_max_len = data.get("val_max_decode_len")
         return cls(
             epochs=int(data.get("epochs", 1)),
             lr=float(data.get("lr", 3e-4)),
@@ -84,6 +86,7 @@ class TrainConfig:
             scheduler_type=str(data.get("scheduler_type", "cosine")),
             early_stopping_patience=int(data.get("early_stopping_patience", 0)),
             select_best_by=str(data.get("select_best_by", "val_cer")),
+            val_max_decode_len=None if raw_val_max_len is None else int(raw_val_max_len),
             show_progress=bool(data.get("show_progress", False)),
         )
 
@@ -216,6 +219,10 @@ class VSRTrainer:
             raise ValueError("ctc_weight must be in [0.0, 1.0]")
         if not 0.0 <= self.cfg.label_smoothing < 1.0:
             raise ValueError("label_smoothing must be in [0.0, 1.0)")
+        if self.cfg.select_best_by.lower() not in ("val_cer", "val_loss"):
+            raise ValueError(
+                f"select_best_by must be 'val_cer' or 'val_loss', got {self.cfg.select_best_by!r}"
+            )
 
         self.device = resolve_device(self.cfg.device)
         self.model = model.to(self.device)
@@ -296,6 +303,7 @@ class VSRTrainer:
             log_probs = log_probs[:, non_empty, :]
             input_lens = input_lens[non_empty]
             valid_mask = valid_mask[non_empty]
+            tgt_out = tgt_out[non_empty]
             target_lens = target_lens[non_empty]
 
         targets = tgt_out[valid_mask]
@@ -336,6 +344,7 @@ class VSRTrainer:
                 blank_id=self.pad_id,
                 pad_id=self.pad_id,
                 eos_id=self.eos_id,
+                bos_id=self.bos_id,
             )
         return self.model.greedy_decode(videos, video_lens, max_len=decode_limit)
 
@@ -421,6 +430,15 @@ class VSRTrainer:
         refs: list[str] = []
         hyps: list[str] = []
 
+        val_decode_limit = (
+            self.cfg.val_max_decode_len
+            if self.cfg.val_max_decode_len is not None
+            else self.cfg.max_decode_len
+        )
+        can_reuse_encoder = (
+            hasattr(self.model, "encode") and hasattr(self.model, "decoder")
+        )
+
         for batch in loader:
             data = _unpack_batch(batch)
             videos = data["videos"].to(self.device, non_blocking=True)
@@ -431,11 +449,51 @@ class VSRTrainer:
             with torch.amp.autocast(
                 device_type=self.device.type, enabled=self.amp_enabled
             ):
-                loss = self._compute_batch_loss(videos, video_lens, tgt_in, tgt_out)
-                if compute_cer_metric:
-                    pred_ids = self._decode_batch_ids(
-                        videos, video_lens, decode_limit=self.cfg.max_decode_len
-                    )
+                if can_reuse_encoder:
+                    enc_out, enc_mask = self.model.encode(videos, video_lens)
+                    ctc_logits = None
+                    if self._supports_ctc():
+                        ctc_logits = self.model.ctc_head(
+                            self.model.ctc_dropout(enc_out)
+                        )
+                        if self.cfg.ctc_weight == 1.0:
+                            loss = self._compute_ctc_loss(ctc_logits, enc_mask, tgt_out)
+                        else:
+                            attn_logits = self.model.decoder(enc_out, enc_mask, tgt_in)
+                            ce_loss = self.criterion(attn_logits.transpose(1, 2), tgt_out)
+                            ctc_loss = self._compute_ctc_loss(ctc_logits, enc_mask, tgt_out)
+                            loss = (
+                                self.cfg.ctc_weight * ctc_loss
+                                + (1.0 - self.cfg.ctc_weight) * ce_loss
+                            )
+                    else:
+                        attn_logits = self.model.decoder(enc_out, enc_mask, tgt_in)
+                        loss = self.criterion(attn_logits.transpose(1, 2), tgt_out)
+
+                    if compute_cer_metric:
+                        if (
+                            self.cfg.ctc_weight == 1.0
+                            and ctc_logits is not None
+                            and hasattr(self.model, "ctc_greedy_decode_from_logits")
+                        ):
+                            pred_ids = self.model.ctc_greedy_decode_from_logits(
+                                ctc_logits,
+                                enc_mask,
+                                blank_id=self.pad_id,
+                                pad_id=self.pad_id,
+                                eos_id=self.eos_id,
+                                bos_id=self.bos_id,
+                            )
+                        else:
+                            pred_ids = self.model.decoder.greedy_decode(
+                                enc_out, enc_mask, max_len=val_decode_limit
+                            )
+                else:
+                    loss = self._compute_batch_loss(videos, video_lens, tgt_in, tgt_out)
+                    if compute_cer_metric:
+                        pred_ids = self._decode_batch_ids(
+                            videos, video_lens, decode_limit=val_decode_limit
+                        )
 
             valid_tokens = int(tgt_out.ne(self.pad_id).sum().item())
             if valid_tokens > 0:
@@ -589,6 +647,7 @@ class VSRTrainer:
 
         history: list[dict[str, Any]] = []
         best_metric = float("inf")
+        best_tiebreak = float("inf")
         best_epoch = 0
         no_improve_epochs = 0
         best_ckpt_path = self.run_dir / "best.pt"
@@ -628,12 +687,18 @@ class VSRTrainer:
                     }
                 )
 
-                if metric < best_metric:
+                # Tie-break theo (val_cer, val_loss) để không bị kẹt ở epoch 1 khi val_cer bằng nhau (ví dụ 1.0).
+                tiebreak = val_loss if val_loss is not None else float("inf")
+                is_better = (metric < best_metric) or (
+                    metric == best_metric and tiebreak < best_tiebreak
+                )
+                if is_better:
                     best_metric = metric
+                    best_tiebreak = tiebreak
                     best_epoch = epoch
                     no_improve_epochs = 0
                     self.save_checkpoint(best_ckpt_path, epoch=epoch, best_metric=metric)
-                else:
+                elif epoch > self.cfg.warmup_epochs:
                     no_improve_epochs += 1
 
                 val_str = f"{val_loss:.4f}" if val_loss is not None else "n/a"

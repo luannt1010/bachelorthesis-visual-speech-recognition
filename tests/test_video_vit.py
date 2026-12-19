@@ -198,6 +198,9 @@ class TestVideoViTFrontend(unittest.TestCase):
     def test_pretrained_load_and_gradual_unfreeze(self):
         from tempfile import TemporaryDirectory
 
+        with self.assertRaises(ValueError):
+            VideoViTFrontend(freeze_warmup_epochs=2)
+
         with TemporaryDirectory() as tmpdir:
             ckpt_path = Path(tmpdir) / "pretrained_vit.pt"
             fake_state = {
@@ -205,7 +208,37 @@ class TestVideoViTFrontend(unittest.TestCase):
                 "patch_embed.proj.bias": torch.randn(16),
                 "pos_embed": torch.randn(1, 17, 16),  # 1 cls + 4x4 grid
             }
+            for i in range(2):
+                fake_state[f"blocks.{i}.norm1.weight"] = torch.ones(16)
+                fake_state[f"blocks.{i}.norm1.bias"] = torch.zeros(16)
+                fake_state[f"blocks.{i}.norm2.weight"] = torch.ones(16)
+                fake_state[f"blocks.{i}.norm2.bias"] = torch.zeros(16)
+                fake_state[f"blocks.{i}.attn.qkv.weight"] = torch.randn(48, 16)
+                fake_state[f"blocks.{i}.attn.qkv.bias"] = torch.zeros(48)
+                fake_state[f"blocks.{i}.attn.proj.weight"] = torch.randn(16, 16)
+                fake_state[f"blocks.{i}.attn.proj.bias"] = torch.zeros(16)
+                fake_state[f"blocks.{i}.mlp.fc1.weight"] = torch.randn(64, 16)
+                fake_state[f"blocks.{i}.mlp.fc1.bias"] = torch.zeros(64)
+                fake_state[f"blocks.{i}.mlp.fc2.weight"] = torch.randn(16, 64)
+                fake_state[f"blocks.{i}.mlp.fc2.bias"] = torch.zeros(16)
             torch.save(fake_state, ckpt_path)
+
+            bad_ckpt_path = Path(tmpdir) / "empty_encoder_vit.pt"
+            torch.save(
+                {"patch_embed.proj.weight": torch.randn(16, 3, 8, 8)}, bad_ckpt_path
+            )
+            with self.assertRaises(ValueError):
+                VideoViTFrontend(
+                    in_channels=1,
+                    img_size=32,
+                    patch_size=8,
+                    tubelet_size=3,
+                    embed_dim=16,
+                    out_dim=12,
+                    num_layers=2,
+                    num_heads=2,
+                    pretrained_path=str(bad_ckpt_path),
+                )
 
             frontend = VideoViTFrontend(
                 in_channels=1,

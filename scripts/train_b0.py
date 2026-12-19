@@ -172,9 +172,13 @@ def _load_real_components(
         "eos_id": tokenizer.eos_id,
     }
 
+    import torch
+
     batch_size = int(train_cfg.get("batch_size", 1))
     num_workers = int(data_cfg.get("num_workers", 2))
-    pin_memory = bool(data_cfg.get("pin_memory", True))
+    device_spec = str(train_cfg.get("device", "auto")).lower()
+    use_cuda = device_spec != "cpu" and torch.cuda.is_available()
+    pin_memory = bool(data_cfg.get("pin_memory", True)) and use_cuda
     persistent_workers = bool(data_cfg.get("persistent_workers", num_workers > 0)) and num_workers > 0
 
     crop_size = int(data_cfg.get("crop_size", 88))
@@ -182,7 +186,9 @@ def _load_real_components(
     mean = float(data_cfg.get("mean", 0.421))
     std = float(data_cfg.get("std", 0.165))
 
-    def _make_loader(ds: VSRDataset, *, shuffle: bool) -> DataLoader:
+    def _make_loader(
+        ds: VSRDataset, *, shuffle: bool, keep_workers: bool = False
+    ) -> DataLoader:
         kwargs: dict[str, Any] = {
             "batch_size": batch_size,
             "shuffle": shuffle,
@@ -191,7 +197,7 @@ def _load_real_components(
             "collate_fn": collate_fn,
         }
         if num_workers > 0:
-            kwargs["persistent_workers"] = persistent_workers
+            kwargs["persistent_workers"] = keep_workers and persistent_workers
         return DataLoader(ds, **kwargs)
 
     train_manifest = data_cfg["train_manifest"]
@@ -204,7 +210,7 @@ def _load_real_components(
         mean=mean,
         std=std,
     )
-    train_loader = _make_loader(train_ds, shuffle=True)
+    train_loader = _make_loader(train_ds, shuffle=True, keep_workers=True)
 
     train_eval_loader = None
     if eval_train:
@@ -217,7 +223,7 @@ def _load_real_components(
             mean=mean,
             std=std,
         )
-        train_eval_loader = _make_loader(train_eval_ds, shuffle=False)
+        train_eval_loader = _make_loader(train_eval_ds, shuffle=False, keep_workers=False)
 
     val_loader = None
     val_manifest = data_cfg.get("val_manifest")
@@ -231,7 +237,7 @@ def _load_real_components(
             mean=mean,
             std=std,
         )
-        val_loader = _make_loader(val_ds, shuffle=False)
+        val_loader = _make_loader(val_ds, shuffle=False, keep_workers=True)
 
     test_loader = None
     test_manifest = data_cfg.get("test_manifest")
@@ -245,7 +251,7 @@ def _load_real_components(
             mean=mean,
             std=std,
         )
-        test_loader = _make_loader(test_ds, shuffle=False)
+        test_loader = _make_loader(test_ds, shuffle=False, keep_workers=False)
 
     return vocab_meta, train_loader, val_loader, test_loader, train_eval_loader, tokenizer.decode
 

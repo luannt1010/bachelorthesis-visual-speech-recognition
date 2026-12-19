@@ -6,8 +6,9 @@ cùng ``out_lens (B,)``.
 
 Cải tiến P2:
 - Nâng cấp backbone 2D lên chuẩn ResNet-18 (4 stage ``[2, 2, 2, 2]`` block, kênh ``(64, 128, 256, 512)``).
-- Chỉ chạy ``backbone2d`` và tính thống kê chuẩn hóa trên các frame hợp lệ (bỏ qua frame padding ``0.0``),
-  hỗ trợ ``norm_type`` (``group`` | ``batch`` | ``layer``) để không bị nhiễu thống kê bởi padding.
+- ``stem3d`` chạy trên input đã zero-mask frame padding; riêng ``backbone2d`` lọc chỉ chạy trên các
+  frame hợp lệ theo ``out_mask``, đồng thời hỗ trợ ``norm_type`` (``group`` | ``batch`` | ``layer``)
+  để tránh nhiễu thống kê BatchNorm bởi frame padding ``0.0``.
 """
 
 from collections.abc import Sequence
@@ -217,7 +218,7 @@ class Conv3D2DFrontend(nn.Module):
         masked_videos = videos.masked_fill(~in_mask[:, None, :, None, None], 0.0)
 
         x = self.stem3d(masked_videos)  # (B, C_stem, T', H', W')
-        b, c, t_out, h_out, w_out = x.shape
+        b, _, t_out, _, _ = x.shape
 
         out_lens = self._compute_out_lens(lens_on_dev, max_out_len=t_out)
         out_steps = torch.arange(t_out, device=videos.device)
