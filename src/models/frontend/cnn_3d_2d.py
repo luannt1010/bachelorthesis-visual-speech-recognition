@@ -6,9 +6,10 @@ cùng ``out_lens (B,)``.
 
 Cải tiến P2:
 - Nâng cấp backbone 2D lên chuẩn ResNet-18 (4 stage ``[2, 2, 2, 2]`` block, kênh ``(64, 128, 256, 512)``).
-- ``stem3d`` chạy trên input đã zero-mask frame padding; riêng ``backbone2d`` lọc chỉ chạy trên các
-  frame hợp lệ theo ``out_mask``, đồng thời hỗ trợ ``norm_type`` (``group`` | ``batch`` | ``layer``)
-  để tránh nhiễu thống kê BatchNorm bởi frame padding ``0.0``.
+- ``stem3d`` conv3d chạy trên input đã zero-mask frame padding; bước norm/pool của ``stem3d`` và toàn bộ
+  ``backbone2d`` lọc chỉ chạy trên các frame hợp lệ theo ``out_mask`` (kể cả khi ``eval``), đồng thời
+  hỗ trợ ``norm_type`` (``batch`` | ``group`` | ``layer``) để đảm bảo đầu ra bất biến theo lượng padding
+  trong batch.
 """
 
 from collections.abc import Sequence
@@ -17,7 +18,7 @@ import torch
 from torch import nn
 
 
-def _make_norm2d(num_channels: int, norm_type: str = "group") -> nn.Module:
+def _make_norm2d(num_channels: int, norm_type: str = "batch") -> nn.Module:
     norm = norm_type.lower()
     if norm == "batch":
         return nn.BatchNorm2d(num_channels)
@@ -31,7 +32,7 @@ def _make_norm2d(num_channels: int, norm_type: str = "group") -> nn.Module:
     raise ValueError(f"Unsupported norm_type: {norm_type!r} (expected 'group', 'batch', or 'layer')")
 
 
-def _make_norm3d(num_channels: int, norm_type: str = "group") -> nn.Module:
+def _make_norm3d(num_channels: int, norm_type: str = "batch") -> nn.Module:
     norm = norm_type.lower()
     if norm == "batch":
         return nn.BatchNorm3d(num_channels)
@@ -51,7 +52,7 @@ class _ResBlock2D(nn.Module):
         in_channels: int,
         out_channels: int,
         stride: int = 1,
-        norm_type: str = "group",
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         self.conv1 = nn.Conv2d(
@@ -105,13 +106,13 @@ class Conv3D2DFrontend(nn.Module):
         self,
         in_channels: int = 1,
         stem_channels: int = 64,
-        stage_channels: Sequence[int] = (64, 128, 256, 512),
+        stage_channels: Sequence[int] = (64, 128, 256),
         blocks_per_stage: Sequence[int] | None = None,
         out_dim: int = 256,
         temporal_kernel: int = 5,
         temporal_stride: int = 1,
         dropout: float = 0.0,
-        norm_type: str = "group",
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         if not stage_channels:
@@ -217,15 +218,19 @@ class Conv3D2DFrontend(nn.Module):
         in_mask = in_steps[None, :] < lens_on_dev[:, None]
         masked_videos = videos.masked_fill(~in_mask[:, None, :, None, None], 0.0)
 
-        x = self.stem3d(masked_videos)  # (B, C_stem, T', H', W')
+        x = self.stem3d[0](masked_videos)  # (B, C_stem, T', H_s, W_s)
         b, _, t_out, _, _ = x.shape
 
         out_lens = self._compute_out_lens(lens_on_dev, max_out_len=t_out)
         out_steps = torch.arange(t_out, device=videos.device)
         out_mask = out_steps[None, :] < out_lens[:, None]  # (B, T')
 
-        # Chỉ đưa các frame hợp lệ qua backbone2d: không tính BN/Conv trên frame padding 0.0.
-        valid_frames = x.permute(0, 2, 1, 3, 4)[out_mask]  # (N_valid, C_stem, H', W')
+        # Chỉ đưa các frame hợp lệ qua norm/pool của stem3d và backbone2d:
+        # tránh frame padding 0.0 làm nhiễu thống kê BatchNorm/GroupNorm kể cả khi eval.
+        valid_frames = x.permute(0, 2, 1, 3, 4)[out_mask]  # (N_valid, C_stem, H_s, W_s)
+        valid_frames = self.stem3d[1](valid_frames.unsqueeze(2)).squeeze(2)
+        valid_frames = self.stem3d[2](valid_frames)
+        valid_frames = self.stem3d[3](valid_frames.unsqueeze(2)).squeeze(2)
         valid_feats = self.backbone2d(valid_frames)
         valid_feats = self.pool2d(valid_feats).flatten(1)
         valid_feats = self.proj(self.dropout(valid_feats))

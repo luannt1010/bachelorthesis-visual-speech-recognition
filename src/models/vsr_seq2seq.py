@@ -61,11 +61,7 @@ class VSRSeq2Seq(nn.Module):
         resolved_enc_dim = (
             enc_dim if enc_dim is not None else _infer_out_dim(encoder, 256)
         )
-        resolved_vocab_size = (
-            ctc_vocab_size
-            if ctc_vocab_size is not None
-            else getattr(decoder, "vocab_size", None)
-        )
+        resolved_vocab_size = ctc_vocab_size
         if isinstance(resolved_vocab_size, int) and resolved_vocab_size > 0:
             self.ctc_dropout = (
                 nn.Dropout(p=ctc_dropout) if ctc_dropout > 0.0 else nn.Identity()
@@ -200,7 +196,7 @@ def build_frontend(cfg: Mapping[str, Any]) -> nn.Module:
         blocks_per_stage = (
             tuple(int(b) for b in raw_blocks) if raw_blocks is not None else None
         )
-        default_stages = (64, 128, 256, 512)
+        default_stages = (64, 128, 256)
         return Conv3D2DFrontend(
             in_channels=int(cfg.get("in_channels", 1)),
             stem_channels=int(cfg.get("stem_channels", 64)),
@@ -212,7 +208,7 @@ def build_frontend(cfg: Mapping[str, Any]) -> nn.Module:
             temporal_kernel=int(cfg.get("temporal_kernel", 5)),
             temporal_stride=int(cfg.get("temporal_stride", 1)),
             dropout=float(cfg.get("dropout", 0.0)),
-            norm_type=str(cfg.get("norm_type", "group")),
+            norm_type=str(cfg.get("norm_type", "batch")),
         )
     if frontend_type == "video_vit":
         from src.models.frontend.video_vit import VideoViTFrontend
@@ -326,12 +322,13 @@ def build_vsr_seq2seq(
         bos_id=bos_id,
         eos_id=eos_id,
     )
+    use_ctc = bool(model_cfg.get("use_ctc", False))
     ctc_dropout = float(model_cfg.get("ctc_dropout", 0.0))
     return VSRSeq2Seq(
         frontend=frontend,
         encoder=encoder,
         decoder=decoder,
         enc_dim=d_enc,
-        ctc_vocab_size=vocab_size,
+        ctc_vocab_size=vocab_size if use_ctc else None,
         ctc_dropout=ctc_dropout,
     )

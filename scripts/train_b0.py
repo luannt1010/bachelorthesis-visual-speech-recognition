@@ -343,14 +343,19 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             )
         )
 
-    model = build_vsr_seq2seq(cfg.get("model", {}), **vocab_meta)
+    train_cfg = TrainConfig.from_mapping(train_cfg_dict)
+    model_cfg = cfg.setdefault("model", {})
+    if train_cfg.ctc_weight > 0.0:
+        model_cfg.setdefault("use_ctc", True)
+
+    model = build_vsr_seq2seq(model_cfg, **vocab_meta)
     trainer = VSRTrainer(
         model=model,
         pad_id=vocab_meta["pad_id"],
         bos_id=vocab_meta["bos_id"],
         eos_id=vocab_meta["eos_id"],
         run_dir=run_dir,
-        train_cfg=TrainConfig.from_mapping(train_cfg_dict),
+        train_cfg=train_cfg,
         full_config=cfg,
         decode_fn=decode_fn,
     )

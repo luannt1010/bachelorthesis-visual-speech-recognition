@@ -56,13 +56,13 @@ class TrainConfig:
     use_amp: bool = True
     max_decode_len: int = 64
     device: str = "auto"
-    ctc_weight: float = 0.3
-    label_smoothing: float = 0.1
+    ctc_weight: float = 0.0
+    label_smoothing: float = 0.0
     warmup_epochs: int = 0
     min_lr: float = 1e-6
-    scheduler_type: str = "cosine"
+    scheduler_type: str = "none"
     early_stopping_patience: int = 0
-    select_best_by: str = "val_cer"
+    select_best_by: str = "val_loss"
     val_max_decode_len: int | None = None
     show_progress: bool = False
 
@@ -79,13 +79,13 @@ class TrainConfig:
             use_amp=bool(data.get("use_amp", True)),
             max_decode_len=int(data.get("max_decode_len", 64)),
             device=str(data.get("device", "auto")),
-            ctc_weight=float(data.get("ctc_weight", 0.3)),
-            label_smoothing=float(data.get("label_smoothing", 0.1)),
+            ctc_weight=float(data.get("ctc_weight", 0.0)),
+            label_smoothing=float(data.get("label_smoothing", 0.0)),
             warmup_epochs=int(data.get("warmup_epochs", 0)),
             min_lr=float(data.get("min_lr", 1e-6)),
-            scheduler_type=str(data.get("scheduler_type", "cosine")),
+            scheduler_type=str(data.get("scheduler_type", "none")),
             early_stopping_patience=int(data.get("early_stopping_patience", 0)),
-            select_best_by=str(data.get("select_best_by", "val_cer")),
+            select_best_by=str(data.get("select_best_by", "val_loss")),
             val_max_decode_len=None if raw_val_max_len is None else int(raw_val_max_len),
             show_progress=bool(data.get("show_progress", False)),
         )
@@ -663,7 +663,7 @@ class VSRTrainer:
                     val_loss, val_cer = self.evaluate_validation(
                         val_loader, compute_cer_metric=monitor_cer
                     )
-                    if monitor_cer and val_cer is not None:
+                    if monitor_cer:
                         metric = val_cer
                     else:
                         metric = val_loss
@@ -687,11 +687,14 @@ class VSRTrainer:
                     }
                 )
 
-                # Tie-break theo (val_cer, val_loss) để không bị kẹt ở epoch 1 khi val_cer bằng nhau (ví dụ 1.0).
+                # Không so val_loss với best_metric đang giữ CER khi epoch bị val_cer=None.
                 tiebreak = val_loss if val_loss is not None else float("inf")
-                is_better = (metric < best_metric) or (
-                    metric == best_metric and tiebreak < best_tiebreak
-                )
+                if metric is None:
+                    is_better = False
+                else:
+                    is_better = (metric < best_metric) or (
+                        metric == best_metric and tiebreak < best_tiebreak
+                    )
                 if is_better:
                     best_metric = metric
                     best_tiebreak = tiebreak

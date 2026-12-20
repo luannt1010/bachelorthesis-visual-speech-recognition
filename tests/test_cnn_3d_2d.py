@@ -80,8 +80,16 @@ class TestConv3D2DFrontend(unittest.TestCase):
             frontend(torch.randn(1, 1, 4, 32, 32), torch.tensor([0]))
 
     def test_train_mode_excludes_padding_from_batchnorm_and_builds_resnet18(self):
-        default_resnet18 = Conv3D2DFrontend()
-        self.assertEqual(len(default_resnet18.backbone2d), 8)
+        default_b0 = Conv3D2DFrontend()
+        self.assertEqual(len(default_b0.backbone2d), 3)
+        self.assertEqual(default_b0.norm_type, "batch")
+
+        resnet18 = Conv3D2DFrontend(
+            stage_channels=(64, 128, 256, 512),
+            blocks_per_stage=(2, 2, 2, 2),
+            norm_type="group",
+        )
+        self.assertEqual(len(resnet18.backbone2d), 8)
 
         frontend = Conv3D2DFrontend(
             stem_channels=8,
@@ -104,6 +112,29 @@ class TestConv3D2DFrontend(unittest.TestCase):
         torch.testing.assert_close(feats[1, 3:], torch.zeros_like(feats[1, 3:]))
         torch.testing.assert_close(altered_feats[1, :3], feats[1, :3])
         torch.testing.assert_close(altered_feats[0, :6], feats[0, :6])
+
+    def test_eval_mode_is_invariant_to_batch_padding_for_all_norms(self):
+        gen = torch.Generator().manual_seed(23)
+        short_clip = torch.randn(1, 1, 5, 32, 32, generator=gen)
+        long_clip = torch.randn(1, 1, 15, 32, 32, generator=gen)
+        batched = torch.zeros(2, 1, 15, 32, 32)
+        batched[0, :, :5] = short_clip[0]
+        batched[1] = long_clip[0]
+
+        for norm_type in ("group", "batch", "layer"):
+            with self.subTest(norm_type=norm_type):
+                frontend = Conv3D2DFrontend(
+                    stem_channels=8,
+                    stage_channels=(8, 16),
+                    out_dim=12,
+                    norm_type=norm_type,
+                ).eval()
+                with torch.no_grad():
+                    single_out, _ = frontend(short_clip, torch.tensor([5], dtype=torch.long))
+                    batch_out, _ = frontend(batched, torch.tensor([5, 15], dtype=torch.long))
+                torch.testing.assert_close(
+                    batch_out[0, :5], single_out[0, :5], atol=1e-5, rtol=1e-4
+                )
 
 
 if __name__ == "__main__":

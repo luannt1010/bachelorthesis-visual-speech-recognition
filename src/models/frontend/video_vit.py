@@ -39,14 +39,36 @@ def _adapt_patch_weight(
         return None
     if weight.shape[1] != target_shape[1]:
         if target_shape[1] == 1:
-            weight = weight.mean(dim=1, keepdim=True)
+            weight = weight.sum(dim=1, keepdim=True)
         else:
             return None
     if weight.shape[2:] != target_shape[2:]:
+        src_vol = float(math.prod(weight.shape[2:]))
+        dst_vol = float(math.prod(target_shape[2:]))
         weight = F.interpolate(
             weight, size=target_shape[2:], mode="trilinear", align_corners=False
         )
+        weight = weight * (src_vol / dst_vol)
     return weight
+
+
+def _build_sincos_pos_embed(
+    num_tokens: int,
+    embed_dim: int,
+    *,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Tạo bảng positional encoding sinusoidal 1D cố định (dùng cho checkpoint VideoMAE)."""
+    pos = torch.arange(num_tokens, dtype=torch.float32).unsqueeze(1)
+    half_dim = embed_dim // 2
+    denom = torch.pow(
+        10000.0, torch.arange(half_dim, dtype=torch.float32) / max(half_dim, 1)
+    )
+    angles = pos / denom.unsqueeze(0)
+    pe = torch.zeros((num_tokens, embed_dim), dtype=torch.float32)
+    pe[:, 0 : 2 * half_dim : 2] = torch.sin(angles)
+    pe[:, 1 : 2 * half_dim : 2] = torch.cos(angles)
+    return pe.unsqueeze(0).to(dtype=dtype)
 
 
 def _adapt_pos_embed(
@@ -394,6 +416,15 @@ class VideoViTFrontend(nn.Module):
             v_b = qkv.get("attention.attention.value.bias")
             if q_b is not None and k_b is not None and v_b is not None:
                 _put_if_match(f"{prefix}.in_proj_bias", torch.cat([q_b, k_b, v_b], dim=0))
+            else:
+                # HuggingFace VideoMAE dùng q_bias / v_bias và không có bias cho key
+                vm_q_b = qkv.get("attention.attention.q_bias")
+                vm_v_b = qkv.get("attention.attention.v_bias")
+                if vm_q_b is not None and vm_v_b is not None:
+                    _put_if_match(
+                        f"{prefix}.in_proj_bias",
+                        torch.cat([vm_q_b, torch.zeros_like(vm_q_b), vm_v_b], dim=0),
+                    )
 
         encoder_keys_loaded = sum(1 for k in adapted if k.startswith("encoder.layers."))
         if encoder_keys_loaded == 0:
@@ -403,10 +434,19 @@ class VideoViTFrontend(nn.Module):
                 "Check that the checkpoint architecture matches the config."
             )
 
+        pos_embed_source = "checkpoint" if "pos_embed" in adapted else "sincos"
+        if pos_embed_source == "sincos":
+            adapted["pos_embed"] = _build_sincos_pos_embed(
+                self.pos_embed.shape[1],
+                self.embed_dim,
+                dtype=self.pos_embed.dtype,
+            )
+
         missing, unexpected = self.load_state_dict(adapted, strict=False)
         return {
             "loaded_keys": len(adapted),
             "encoder_keys_loaded": encoder_keys_loaded,
+            "pos_embed_source": pos_embed_source,
             "missing_keys": len(missing),
             "unexpected_keys": len(unexpected),
         }

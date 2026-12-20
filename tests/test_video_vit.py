@@ -272,6 +272,63 @@ class TestVideoViTFrontend(unittest.TestCase):
             self.assertTrue(frontend.encoder.layers[0].linear1.weight.requires_grad)
             self.assertTrue(frontend.tubelet_embed.weight.requires_grad)
 
+    def test_adapt_patch_weight_preserves_output_magnitude(self):
+        from src.models.frontend.video_vit import _adapt_patch_weight
+
+        # RGB constant kernel 16x16 -> grayscale 8x8 with tubelet_size=1
+        src = torch.full((4, 3, 16, 16), 0.25)
+        adapted = _adapt_patch_weight(src, (4, 1, 1, 8, 8))
+        self.assertIsNotNone(adapted)
+        # Sum over RGB = 0.75 per pixel; sum over 16x16 = 0.75 * 256 = 192
+        expected_sum = src.sum(dim=(1, 2, 3))
+        actual_sum = adapted.sum(dim=(1, 2, 3, 4))
+        torch.testing.assert_close(actual_sum, expected_sum, atol=1e-4, rtol=1e-4)
+
+    def test_videomae_q_bias_v_bias_and_sincos_pos_embed(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "videomae_style.pt"
+            q_b = torch.full((16,), 0.25)
+            v_b = torch.full((16,), -0.5)
+            fake_state = {
+                "embeddings.patch_embeddings.projection.weight": torch.randn(16, 3, 3, 8, 8),
+                "embeddings.patch_embeddings.projection.bias": torch.zeros(16),
+                "encoder.layer.0.layernorm_before.weight": torch.ones(16),
+                "encoder.layer.0.layernorm_before.bias": torch.zeros(16),
+                "encoder.layer.0.layernorm_after.weight": torch.ones(16),
+                "encoder.layer.0.layernorm_after.bias": torch.zeros(16),
+                "encoder.layer.0.attention.attention.query.weight": torch.randn(16, 16),
+                "encoder.layer.0.attention.attention.key.weight": torch.randn(16, 16),
+                "encoder.layer.0.attention.attention.value.weight": torch.randn(16, 16),
+                "encoder.layer.0.attention.attention.q_bias": q_b,
+                "encoder.layer.0.attention.attention.v_bias": v_b,
+                "encoder.layer.0.attention.output.dense.weight": torch.randn(16, 16),
+                "encoder.layer.0.attention.output.dense.bias": torch.zeros(16),
+                "encoder.layer.0.intermediate.dense.weight": torch.randn(64, 16),
+                "encoder.layer.0.intermediate.dense.bias": torch.zeros(64),
+                "encoder.layer.0.output.dense.weight": torch.randn(16, 64),
+                "encoder.layer.0.output.dense.bias": torch.zeros(16),
+            }
+            torch.save(fake_state, ckpt_path)
+
+            frontend = VideoViTFrontend(
+                in_channels=1,
+                img_size=32,
+                patch_size=8,
+                tubelet_size=3,
+                embed_dim=16,
+                out_dim=12,
+                num_layers=1,
+                num_heads=2,
+            )
+            info = frontend.load_pretrained_weights(pretrained_path=str(ckpt_path))
+            self.assertEqual(info["pos_embed_source"], "sincos")
+            in_proj_bias = frontend.encoder.layers[0].self_attn.in_proj_bias
+            torch.testing.assert_close(in_proj_bias[:16], q_b)
+            torch.testing.assert_close(in_proj_bias[16:32], torch.zeros(16))
+            torch.testing.assert_close(in_proj_bias[32:], v_b)
+
 
 if __name__ == "__main__":
     unittest.main()

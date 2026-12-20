@@ -126,6 +126,9 @@ class TestVSRSeq2Seq(unittest.TestCase):
                     eos_id=EOS_ID,
                 )
                 self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+                self.assertEqual(model.frontend.norm_type, "batch")
+                self.assertEqual(len(model.frontend.backbone2d), 3)
+                self.assertIsNone(model.ctc_head)
                 self.assertIsInstance(model.encoder, BiGRUEncoder)
                 self.assertIsInstance(model.decoder, RNNDecoder)
                 self.assertIsInstance(model.decoder.decoder, expected_rnn)
@@ -133,9 +136,30 @@ class TestVSRSeq2Seq(unittest.TestCase):
                 self.assertEqual(model.decoder.decoder.hidden_size, 256)
                 self.assertEqual(model.decoder.decoder.num_layers, 2)
 
+        for cfg_name, expected_rnn in (
+            ("p2_gru.yaml", nn.GRU),
+            ("p2_lstm.yaml", nn.LSTM),
+        ):
+            with self.subTest(config=cfg_name):
+                cfg = load_yaml(REPO_ROOT / "configs" / cfg_name)
+                model = build_vsr_seq2seq(
+                    cfg["model"],
+                    vocab_size=30,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                )
+                self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+                self.assertEqual(model.frontend.norm_type, "group")
+                self.assertEqual(len(model.frontend.backbone2d), 8)
+                self.assertIsNotNone(model.ctc_head)
+                self.assertIsInstance(model.decoder.decoder, expected_rnn)
+
     def test_hybrid_ctc_head_and_ctc_greedy_decode(self):
+        model_cfg = small_model_config("bigru", "gru")
+        model_cfg["use_ctc"] = True
         model = build_vsr_seq2seq(
-            small_model_config("bigru", "gru"),
+            model_cfg,
             vocab_size=VOCAB_SIZE,
             pad_id=PAD_ID,
             bos_id=BOS_ID,

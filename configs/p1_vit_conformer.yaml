@@ -4,6 +4,7 @@
 # Khi chạy P1 pretrained thật, mở chú thích khối pretrained bên dưới (hoặc truyền qua config riêng):
 #   experiment.init_source: pretrained
 #   model.frontend.pretrained_name: vit_tiny_patch16_224
+#   model.frontend.patch_size: 16
 #   model.frontend.embed_dim: 192
 #   model.frontend.num_layers: 12
 #   model.frontend.num_heads: 3
@@ -29,6 +30,7 @@ data:
   std: 0.165
 
 model:
+  use_ctc: true
   frontend:
     type: video_vit
     in_channels: 1
