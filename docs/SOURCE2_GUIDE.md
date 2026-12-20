@@ -2,7 +2,7 @@
 
 ## 1. Điều kiện tiên quyết
 - Các gói Python trong `.venv` (`yt-dlp`, `faster-whisper`, `opencv-python`, `mediapipe`) đã được cài sẵn.
-- **Khuyến nghị cài thêm `ffmpeg`** để `yt-dlp` ghép video ≥ 720p và cắt clip nhanh hơn (nếu chưa có, script vẫn tự fallback sang `cv2` khi cắt clip):
+- **Bắt buộc cài thêm `ffmpeg`** để `yt-dlp` tải và ghép video YouTube ≥ 720p (nếu thiếu `ffmpeg`, script sẽ tự fallback sang luồng progressive có thể thấp hơn 720p và dùng `cv2` để cắt clip):
   ```powershell
   winget install Gyan.FFmpeg
   ```
