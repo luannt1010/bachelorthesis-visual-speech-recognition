@@ -1,6 +1,64 @@
+"""ConformerEncoder cho nhánh P0 (thay drop-in cho BiGRUEncoder).
+
+Nhận ``feats (B, T, D_vis)`` và ``out_lens (B,)``, trả ``enc_out (B, T, D)`` và
+``enc_mask (B, T)``. Mọi phép trộn theo thời gian đều bỏ qua frame padding:
+MHA dùng ``key_padding_mask``, ConvModule đặt padding về 0 trước depthwise conv
+và BatchNorm chỉ tính thống kê trên frame hợp lệ (``MaskedBatchNorm1d``), nên
+đầu ra tại frame thật không phụ thuộc vào lượng padding trong batch.
+"""
+
 import torch
-import torch.nn as nn 
+import torch.nn as nn
 import torch.nn.functional as F
+
+
+class MaskedBatchNorm1d(nn.BatchNorm1d):
+    """BatchNorm1d cho ``x (B, C, T)`` chỉ tính mean/var trên các frame có ``mask=True``.
+
+    Lúc train, mean/var của batch và running stats chỉ lấy từ frame hợp lệ.
+    Lúc eval dùng running stats như ``nn.BatchNorm1d``. Không truyền ``mask``
+    thì giống hệt ``nn.BatchNorm1d``. Tên tham số và buffer giữ nguyên nên
+    checkpoint của ``nn.BatchNorm1d`` nạp được trực tiếp.
+    """
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        if mask is None:
+            return super().forward(x)
+        if x.dim() != 3:
+            raise ValueError("MaskedBatchNorm1d expects input of shape (B, C, T)")
+        # Như nn.BatchNorm1d dưới autocast: tính thống kê bằng float32.
+        input_dtype = x.dtype
+        x = x.float()
+
+        use_batch_stats = self.training or not self.track_running_stats
+        if use_batch_stats:
+            valid = mask[:, None, :].to(x.dtype)
+            count = valid.sum()
+            if count < 1:
+                raise ValueError("MaskedBatchNorm1d needs at least one valid frame")
+            mean = (x * valid).sum(dim=(0, 2)) / count
+            var = (((x - mean[None, :, None]) * valid) ** 2).sum(dim=(0, 2)) / count
+            if self.training and self.track_running_stats:
+                self._update_running_stats(mean, var, count)
+        else:
+            mean, var = self.running_mean, self.running_var
+
+        out = (x - mean[None, :, None]) / torch.sqrt(var[None, :, None] + self.eps)
+        if self.affine:
+            out = out * self.weight[None, :, None] + self.bias[None, :, None]
+        return out.masked_fill(~mask[:, None, :], 0.0).to(input_dtype)
+
+    @torch.no_grad()
+    def _update_running_stats(self, mean, var, count):
+        self.num_batches_tracked.add_(1)
+        if self.momentum is None:
+            factor = 1.0 / float(self.num_batches_tracked)
+        else:
+            factor = self.momentum
+        # Giống nn.BatchNorm1d: running_var lưu phương sai không chệch.
+        unbiased = var * (count / (count - 1)) if count > 1 else var
+        self.running_mean.mul_(1 - factor).add_(mean.detach().to(self.running_mean.dtype), alpha=factor)
+        self.running_var.mul_(1 - factor).add_(unbiased.detach().to(self.running_var.dtype), alpha=factor)
 
 class FFN(nn.Module):
     def __init__(self, d_model=256, dropout_rate=0.3):
@@ -32,15 +90,20 @@ class FFN(nn.Module):
         return out
 
 class ConvModule(nn.Module):
-    def __init__(self, d_model=256, dropout_rate=0.3):
+    def __init__(self, d_model=256, dropout_rate=0.3, kernel_size=15):
         super().__init__()
+        if kernel_size < 1 or kernel_size % 2 == 0:
+            raise ValueError("kernel_size must be a positive odd integer (khuyến nghị 15-31)")
         self.layernorm = nn.LayerNorm(d_model)
         self.pointwise_conv1 = nn.Conv1d(d_model, 2 * d_model, kernel_size=1)
         self.glu = nn.GLU(dim=1)
-        self.depthwise_conv = nn.Conv1d(d_model, d_model, kernel_size=5, stride=1, padding=2, groups=d_model)
+        self.depthwise_conv = nn.Conv1d(
+            d_model, d_model, kernel_size=kernel_size, stride=1,
+            padding=kernel_size // 2, groups=d_model,
+        )
 
         self.pointwise_conv2 = nn.Conv1d(d_model, d_model, kernel_size=1)
-        self.batch_norm = nn.BatchNorm1d(d_model)
+        self.batch_norm = MaskedBatchNorm1d(d_model)
         self.silu = nn.SiLU()
         self.dropout = nn.Dropout(dropout_rate)
 
@@ -64,8 +127,12 @@ class ConvModule(nn.Module):
 
         Sau GLU, dùng ~enc_mask[:, None, :] để đặt padding về 0.
         Depthwise conv dùng một bộ lọc riêng cho từng kênh. Với
-        kernel 5, khi tính bước t nó đọc từ t-2 đến t+2. Mask giúp
+        kernel k, khi tính bước t nó đọc từ t-k//2 đến t+k//2. Mask giúp
         giá trị padding không lọt vào cửa sổ của bước thật sát biên.
+
+        Sau depthwise conv, frame padding lại khác 0 (bias và giá trị tràn
+        từ frame thật), nên BatchNorm chỉ lấy mean/var trên frame hợp lệ
+        rồi đặt padding về 0.
 
         Sau BatchNorm, SiLU, conv kernel 1 và dropout, đổi lại shape
         (B, T, D) rồi cộng đầu vào ban đầu.
@@ -74,7 +141,8 @@ class ConvModule(nn.Module):
         x = self.layernorm(x).transpose(1, 2)
         x = self.glu(self.pointwise_conv1(x))
         padding = x.masked_fill(~enc_mask[:, None, :], 0.0)
-        out = self.dropout(self.pointwise_conv2(self.silu(self.batch_norm(self.depthwise_conv(padding)))))
+        normalized = self.batch_norm(self.depthwise_conv(padding), enc_mask)
+        out = self.dropout(self.pointwise_conv2(self.silu(normalized)))
         return torch.add(out.transpose(1, 2), identity)
 
 class MHA(nn.Module):
@@ -113,11 +181,13 @@ class MHA(nn.Module):
         return torch.add(self.dropout(attn_out), identity)
 
 class ConformerBlock(nn.Module):
-    def __init__(self, d_model=256, dropout_rate=0.3, num_head=4):
+    def __init__(self, d_model=256, dropout_rate=0.3, num_head=4, conv_kernel_size=15):
         super().__init__()
         self.ffn1 = FFN(d_model=d_model, dropout_rate=dropout_rate)
         self.mha = MHA(d_model=d_model, num_heads=num_head, dropout_rate=dropout_rate)
-        self.conv_module = ConvModule(d_model=d_model, dropout_rate=dropout_rate)
+        self.conv_module = ConvModule(
+            d_model=d_model, dropout_rate=dropout_rate, kernel_size=conv_kernel_size
+        )
         self.ffn2 = FFN(d_model=d_model, dropout_rate=dropout_rate)
         self.layernorm = nn.LayerNorm(d_model)
 
@@ -141,11 +211,17 @@ class ConformerBlock(nn.Module):
         return x.masked_fill(~enc_mask[..., None], 0.0)
 
 class ConformerEncoder(nn.Module):
-    def __init__(self, d_vis, d_model=256, num_layers=1, num_heads=4, dropout_rate=0.1):
+    def __init__(self, d_vis, d_model=256, num_layers=1, num_heads=4, dropout_rate=0.1,
+                 conv_kernel_size=15):
         super().__init__()
+        self.d_model = d_model
+        self.conv_kernel_size = conv_kernel_size
         self.input_proj = nn.Linear(d_vis, d_model)
         self.blocks = nn.ModuleList([
-            ConformerBlock(d_model=d_model, dropout_rate=dropout_rate, num_head=num_heads)
+            ConformerBlock(
+                d_model=d_model, dropout_rate=dropout_rate, num_head=num_heads,
+                conv_kernel_size=conv_kernel_size,
+            )
             for _ in range(num_layers)
         ])
 

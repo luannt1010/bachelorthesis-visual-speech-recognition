@@ -1,0 +1,60 @@
+{
+  "dataset": "grid",
+  "protocol": "seen_speakers",
+  "speakers": [
+    "s1",
+    "s2",
+    "s3",
+    "s4"
+  ],
+  "ratios": {
+    "train": 0.9,
+    "val": 0.05,
+    "test": 0.05
+  },
+  "seed": 42,
+  "errors": {},
+  "splits": {
+    "train": {
+      "clips": 3600,
+      "hours": 3.0,
+      "speakers": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ]
+    },
+    "val": {
+      "clips": 200,
+      "hours": 0.1667,
+      "speakers": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ]
+    },
+    "test": {
+      "clips": 200,
+      "hours": 0.1667,
+      "speakers": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ]
+    },
+    "overfit_16": {
+      "clips": 16,
+      "hours": 0.0133,
+      "speakers": [
+        "s1",
+        "s2",
+        "s3",
+        "s4"
+      ]
+    }
+  },
+  "vocab_size": 31
+}

@@ -15,21 +15,11 @@ from typing import Any
 import torch
 from torch import nn
 
+from src.models.decoder.beam_search import beam_search as _beam_search
 from src.models.decoder.rnn_decoder import RNNDecoder
 from src.models.encoder.bigru_encoder import BiGRUEncoder
+from src.models.encoder.conformer_encoder import ConformerEncoder
 from src.models.frontend.cnn_3d_2d import Conv3D2DFrontend
-
-
-def _load_conformer_encoder_class():
-    """Hỗ trợ cả vị trí hiện tại (decoder/) lẫn vị trí chuẩn trong TASK_P1 (encoder/)."""
-    try:
-        from src.models.encoder.conformer_encoder import ConformerEncoder
-
-        return ConformerEncoder
-    except ImportError:
-        from src.models.decoder.conformer_encoder import ConformerEncoder
-
-        return ConformerEncoder
 
 
 def _infer_out_dim(module: nn.Module, fallback: int) -> int:
@@ -183,6 +173,41 @@ class VSRSeq2Seq(nn.Module):
                 )
         return out
 
+    @torch.no_grad()
+    def beam_search(
+        self,
+        videos: torch.Tensor,
+        video_lens: torch.Tensor,
+        max_len: int,
+        beam_size: int = 5,
+        ctc_weight: float = 0.0,
+        length_penalty: float = 1.0,
+        ctc_pre_beam: int | None = None,
+    ) -> torch.Tensor:
+        """Beam search trên decoder, cộng điểm CTC prefix khi ``ctc_weight > 0``.
+
+        Nhánh CTC cần ``self.ctc_head`` (Linear ``enc_dim -> vocab``) và dùng
+        ``blank = pad_id`` như ``nn.CTCLoss`` trong trainer.
+        """
+        enc_out, enc_mask = self.encode(videos, video_lens)
+        ctc_log_probs = None
+        if ctc_weight > 0.0:
+            ctc_head = getattr(self, "ctc_head", None)
+            if ctc_head is None:
+                raise ValueError("ctc_weight > 0 requires a model with ctc_head")
+            ctc_log_probs = torch.log_softmax(ctc_head(enc_out).float(), dim=-1)
+        return _beam_search(
+            self.decoder,
+            enc_out,
+            enc_mask,
+            max_len=max_len,
+            beam_size=beam_size,
+            ctc_log_probs=ctc_log_probs,
+            ctc_weight=ctc_weight,
+            length_penalty=length_penalty,
+            ctc_pre_beam=ctc_pre_beam,
+        )
+
     def count_parameters(self, trainable_only: bool = False) -> int:
         if trainable_only:
             return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -252,14 +277,14 @@ def build_encoder(cfg: Mapping[str, Any], input_dim: int) -> nn.Module:
             dropout=float(cfg.get("dropout", 0.2)),
         )
     if encoder_type == "conformer":
-        conformer_cls = _load_conformer_encoder_class()
         d_model = int(cfg.get("d_model", 256))
-        encoder = conformer_cls(
+        encoder = ConformerEncoder(
             d_vis=input_dim,
             d_model=d_model,
             num_layers=int(cfg.get("num_layers", 4)),
             num_heads=int(cfg.get("num_heads", 4)),
             dropout_rate=float(cfg.get("dropout_rate", cfg.get("dropout", 0.1))),
+            conv_kernel_size=int(cfg.get("conv_kernel_size", 15)),
         )
         encoder.out_dim = d_model
         return encoder
@@ -273,13 +298,19 @@ def build_decoder(
     pad_id: int,
     bos_id: int,
     eos_id: int,
+    frame_stride: int = 1,
 ) -> nn.Module:
+    """``frame_stride``: số frame video gộp thành một bước encoder (``temporal_stride``
+    của frontend). ``max_len_ratio`` trong config tính theo frame video nên được
+    nhân với ``frame_stride`` trước khi đưa vào decoder."""
     decoder_type = str(cfg.get("type", "rnn")).lower()
     if decoder_type in ("rnn", "gru", "lstm"):
         default_cell = "gru" if decoder_type == "rnn" else decoder_type
         cell_type = str(cfg.get("cell_type", default_cell)).lower()
         if cell_type not in ("gru", "lstm"):
             raise ValueError(f"Unsupported RNN cell_type: {cell_type!r}")
+        raw_ratio = cfg.get("max_len_ratio", 1.3)
+        max_len_ratio = None if raw_ratio is None else float(raw_ratio) * max(int(frame_stride), 1)
         return RNNDecoder(
             pad_id=pad_id,
             bos_id=bos_id,
@@ -291,6 +322,13 @@ def build_decoder(
             embed_dim=int(cfg.get("embed_dim", 128)),
             num_layers=int(cfg.get("num_layers", 2)),
             decoder_dropout=float(cfg.get("decoder_dropout", cfg.get("dropout", 0.2))),
+            attention_type=str(cfg.get("attention_type", "location")).lower(),
+            attn_dim=int(cfg.get("attn_dim", 128)),
+            location_channels=int(cfg.get("location_channels", 10)),
+            location_kernel=int(cfg.get("location_kernel", 31)),
+            concat_context=bool(cfg.get("concat_context", True)),
+            max_len_ratio=max_len_ratio,
+            max_len_margin=int(cfg.get("max_len_margin", 5)),
         )
     raise ValueError(f"Unsupported decoder type: {decoder_type!r}")
 
@@ -321,6 +359,7 @@ def build_vsr_seq2seq(
         pad_id=pad_id,
         bos_id=bos_id,
         eos_id=eos_id,
+        frame_stride=int(getattr(frontend, "temporal_stride", 1) or 1),
     )
     use_ctc = bool(model_cfg.get("use_ctc", False))
     ctc_dropout = float(model_cfg.get("ctc_dropout", 0.0))

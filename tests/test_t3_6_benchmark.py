@@ -42,11 +42,18 @@ class TestBenchmark(unittest.TestCase):
         encoder.touch()
 
         self.configs = {model: self.root / f"{model}.yaml" for model in run_multiseed.MODELS}
-        for model, cell in (("b0_gru", "gru"), ("b0_lstm", "lstm")):
+        model_sections = {
+            "b0_gru": {"decoder": {"cell_type": "gru"}},
+            "b0_lstm": {"decoder": {"cell_type": "lstm"}},
+            "p0": {"encoder": {"type": "conformer"}, "decoder": {"cell_type": "gru"}},
+            "p1": {"frontend": {"type": "video_vit"}, "encoder": {"type": "conformer"},
+                   "decoder": {"cell_type": "gru"}},
+        }
+        for model, section in model_sections.items():
             write_yaml(self.configs[model], {
                 "experiment": {"name": model, "seed": 7, "init_source": "scratch"},
                 "data": {"vocab_path": str(vocab), "train_manifest": "unused_train_1h.tsv"},
-                "model": {"decoder": {"cell_type": cell}},
+                "model": section,
             })
         write_yaml(self.configs["b1"], {
             "seed": 7,
@@ -93,9 +100,10 @@ class TestBenchmark(unittest.TestCase):
 
     def test_build_jobs_uses_common_manifests_and_runner_specific_seeds(self):
         self.assertEqual([(job["model"], job["seed"]) for job in self.jobs], [
-            ("b0_gru", 42), ("b0_gru", 43), ("b0_lstm", 42), ("b0_lstm", 43), ("b1", 42), ("b1", 43),
+            ("b0_gru", 42), ("b0_gru", 43), ("b0_lstm", 42), ("b0_lstm", 43),
+            ("p0", 42), ("p0", 43), ("p1", 42), ("p1", 43), ("b1", 42), ("b1", 43),
         ])
-        self.assertEqual(len({job["run_dir"] for job in self.jobs}), 6)
+        self.assertEqual(len({job["run_dir"] for job in self.jobs}), 10)
         for job in self.jobs:
             config = job["config"]
             if job["model"] == "b1":
@@ -187,8 +195,8 @@ class TestBenchmark(unittest.TestCase):
 
         with (self.runs_dir / "runs_val.csv").open(encoding="utf-8", newline="") as file:
             rows = list(csv.DictReader(file))
-        self.assertEqual(len(rows), 6)
-        self.assertEqual({row["model"] for row in rows}, {"B0-G", "B0-L", "B1"})
+        self.assertEqual(len(rows), 10)
+        self.assertEqual({row["model"] for row in rows}, {"B0-G", "B0-L", "P0-G", "P1-G", "B1"})
         self.assertEqual({row["train_hours"] for row in rows}, {"5.0"})
         self.assertEqual({float(row["infer_ms_mean"]) for row in rows}, {30.0})
         self.assertEqual({float(row["infer_sec"]) for row in rows}, {7.0})
@@ -196,7 +204,7 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual({(row["s"], row["d"], row["i"]) for row in rows}, {("1", "2", "3")})
         self.assertEqual({row["pretraining_data"] for row in rows if row["model"] == "B1"}, {"LRS3"})
         val_md = (self.runs_dir / "summary_val.md").read_text(encoding="utf-8")
-        self.assertEqual(val_md.count("0.4500 ± 0.0707"), 3)
+        self.assertEqual(val_md.count("0.4500 ± 0.0707"), 5)
 
         with (self.runs_dir / "runs_test.csv").open(encoding="utf-8", newline="") as file:
             rows = list(csv.DictReader(file))
@@ -228,6 +236,69 @@ class TestBenchmark(unittest.TestCase):
             aggregate_benchmark.read_run(run_dir, "val")
         write_json(legacy, dict(report, split="val"))
         self.assertEqual(aggregate_benchmark.read_run(run_dir, "val")["wer"], 0.4)
+
+
+class TestBenchmarkModelNames(unittest.TestCase):
+    """_run_metadata phân loại theo frontend/encoder/cell/ctc/P2 (TASK_P2, TV3)."""
+
+    def config(self, frontend="conv3d_2d", encoder="bigru", cell="gru", ctc=None, data=None, decode=None):
+        cfg = {
+            "experiment": {"name": "exp", "seed": 1, "init_source": "scratch"},
+            "data": dict({"train_manifest": "data/manifests/train_5h.tsv",
+                          "val_manifest": "data/manifests/val.tsv"}, **(data or {})),
+            "model": {"frontend": {"type": frontend}, "encoder": {"type": encoder},
+                      "decoder": {"cell_type": cell}},
+            "train": {} if ctc is None else {"ctc_weight": ctc},
+        }
+        if decode is not None:
+            cfg["decode"] = decode
+        return cfg
+
+    def test_model_names(self):
+        cases = [
+            (self.config(), "B0-G"),
+            (self.config(cell="LSTM"), "B0-L"),
+            (self.config(frontend="resnet18_3d_2d"), "B0-G"),
+            (self.config(encoder="conformer"), "P0-G"),
+            (self.config(encoder="conformer", cell="lstm"), "P0-L"),
+            (self.config(frontend="video_vit", encoder="conformer"), "P1-G"),
+            (self.config(ctc=0.3), "B0-G+CTC"),
+            (self.config(encoder="conformer", ctc=1.0), "P0-G+CTC-only"),
+            (self.config(ctc=0.0), "B0-G"),
+            (self.config(data={"preprocess": "p2"}), "B0-G+P2"),
+            (self.config(data={"train_manifest": "data/manifests/train_5h_p2.tsv"}), "B0-G+P2"),
+            (self.config(data={"roi_dir": "data/processed/roi_p2/vicocktail"}), "B0-G+P2"),
+        ]
+        for cfg, expected in cases:
+            with self.subTest(expected=expected, cfg=cfg["model"]):
+                self.assertEqual(aggregate_benchmark._run_metadata(cfg, "val")["model"], expected)
+
+    def test_decode_column(self):
+        meta = aggregate_benchmark._run_metadata
+        self.assertEqual(meta(self.config(), "val")["decode"], "greedy")
+        self.assertEqual(meta(self.config(ctc=1.0), "val")["decode"], "ctc_greedy")
+        beam = {"method": "beam", "beam_size": 5, "ctc_weight": 0.3}
+        self.assertEqual(meta(self.config(decode=beam), "val")["decode"], "beam5+ctc0.3")
+        self.assertEqual(meta(self.config(decode=dict(beam, ctc_weight=0)), "val")["decode"], "beam5")
+
+    def test_unknown_combination_is_rejected(self):
+        with self.assertRaises(ValueError):
+            aggregate_benchmark._run_metadata(self.config(encoder="transformer"), "val")
+        with self.assertRaises(ValueError):
+            aggregate_benchmark._run_metadata(self.config(cell="rnn"), "val")
+
+    def test_multiseed_rejects_a_config_under_the_wrong_model(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = root / "p0.yaml"
+            vocab = root / "vocab.json"
+            vocab.touch()
+            write_yaml(config, dict(self.config(encoder="conformer"), data={"vocab_path": str(vocab)}))
+            manifests = {name: str(root / f"{name}.tsv") for name in ("train_manifest", "val_manifest", "test_manifest")}
+            with self.assertRaisesRegex(ValueError, "does not match b0_gru"):
+                run_multiseed.build_jobs({"b0_gru": config}, [1], root / "runs", manifests, "py", "py")
+            jobs = run_multiseed.build_jobs({"p0": config}, [1, 2], root / "runs", manifests, "py", "py")
+            self.assertEqual([job["run_dir"].name for job in jobs], ["exp_seed1", "exp_seed2"])
 
 
 if __name__ == "__main__":

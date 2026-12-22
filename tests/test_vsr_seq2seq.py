@@ -200,3 +200,44 @@ class TestVSRSeq2Seq(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBuildOptionsP2(unittest.TestCase):
+    def test_new_decoder_and_conformer_options_are_read_from_config(self):
+        from src.models.decoder.attention import AdditiveAttention, LocationAwareAttention
+
+        default = build_vsr_seq2seq(
+            small_model_config("conformer", "gru"),
+            vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID,
+        )
+        self.assertIsInstance(default.decoder.attention, LocationAwareAttention)
+        self.assertEqual(default.decoder.fc.in_features, 16 + 16)
+        self.assertAlmostEqual(default.decoder.max_len_ratio, 1.3)
+        self.assertEqual(default.encoder.blocks[0].conv_module.depthwise_conv.kernel_size, (15,))
+
+        cfg = small_model_config("conformer", "lstm")
+        cfg["frontend"]["temporal_stride"] = 2
+        cfg["encoder"]["conv_kernel_size"] = 31
+        cfg["decoder"].update(
+            attention_type="additive", concat_context=False, max_len_ratio=0.8, max_len_margin=2
+        )
+        model = build_vsr_seq2seq(
+            cfg, vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID
+        )
+        self.assertIsInstance(model.decoder.attention, AdditiveAttention)
+        self.assertEqual(model.decoder.fc.in_features, 16)
+        # max_len_ratio tính theo frame video; frontend gộp 2 frame thành 1 bước.
+        self.assertAlmostEqual(model.decoder.max_len_ratio, 1.6)
+        self.assertEqual(model.decoder.max_len_margin, 2)
+        self.assertEqual(model.encoder.blocks[0].conv_module.depthwise_conv.kernel_size, (31,))
+
+    def test_p0_config_builds_conformer_between_cnn_frontend_and_rnn_decoder(self):
+        cfg = load_yaml(REPO_ROOT / "configs" / "p0_conformer.yaml")
+        model = build_vsr_seq2seq(
+            cfg["model"], vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID
+        )
+        self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+        self.assertEqual(type(model.encoder).__name__, "ConformerEncoder")
+        self.assertIsInstance(model.decoder, RNNDecoder)
+        kernel = model.encoder.blocks[0].conv_module.depthwise_conv.kernel_size[0]
+        self.assertTrue(15 <= kernel <= 31)

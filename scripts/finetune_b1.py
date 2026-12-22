@@ -1,7 +1,23 @@
+"""Fine-tune B1 (AV-HuBERT, chỉ video) trên manifest của dự án rồi xuất dự đoán val/test.
+
+- Nhãn ``.wrd`` và câu dùng để train SentencePiece đều qua ``normalize_label``
+  (NFC + chữ thường + gộp khoảng trắng), nên tokenizer và nhãn khớp nhau.
+- ``avi_cache_dir``: ROI ``.npy`` được đổi sang ``.avi`` (FFV1) một lần, đặt theo
+  đường dẫn ROI, rồi dùng lại cho mọi seed và mọi manifest (5h ⊂ 10h ⊂ 30h).
+  File ``.avi`` được ghi lại khi ``.npy`` mới hơn. ``null`` thì ghi vào run dir như cũ.
+- ``train.max_tokens``: số frame video tối đa mỗi batch (``dataset.max_tokens``
+  của Fairseq), gom nhiều clip ngắn vào một batch thay vì ``batch_size`` cố định.
+
+Script chạy trong môi trường ``avhubert`` (Python 3.8).
+"""
+
 import argparse
 import csv
+import hashlib
+import os
 import subprocess
 import sys
+import unicodedata
 from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
@@ -18,6 +34,13 @@ from src.utils.seed import seed_everything
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ROI_ROOT = Path("data/processed/roi")
+
+
+def normalize_label(text):
+    """NFC + chữ thường + gộp khoảng trắng, dùng chung cho nhãn và SentencePiece."""
+    text = unicodedata.normalize("NFC", text)
+    return unicodedata.normalize("NFC", " ".join(text.lower().split()))
 
 
 def _read_manifest(manifest_path, split=None, require_frames=False):
@@ -77,29 +100,74 @@ def write_roi_video(roi_path, video_path):
     return roi.shape[0]
 
 
-def prepare_split(manifest_path, split_name, data_dir):
+def _roi_frame_count(roi_path):
+    """Đọc số frame từ header ``.npy`` (không nạp dữ liệu) và kiểm tra shape."""
+    roi = np.load(roi_path, mmap_mode="r", allow_pickle=False)
+    if roi.ndim != 3 or roi.shape[1:] != (96, 96) or roi.shape[0] == 0 or roi.dtype != np.uint8:
+        raise ValueError(f"{roi_path}: expected a non-empty (T, 96, 96) uint8 ROI")
+    return int(roi.shape[0])
+
+
+def cache_video_name(roi_path):
+    """Đường dẫn tương đối của ``.avi`` trong cache, suy ra từ đường dẫn ROI trong manifest."""
+    path = Path(roi_path)
+    if not path.is_absolute() and ".." not in path.parts:
+        parts = path.parts
+        if parts[: len(ROI_ROOT.parts)] == ROI_ROOT.parts:
+            path = Path(*parts[len(ROI_ROOT.parts):])
+        return path.with_suffix(".avi").as_posix()
+    digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
+    return f"_external/{digest}.avi"
+
+
+def cached_roi_video(roi_path, video_path):
+    """Ghi ``.avi`` nếu chưa có hoặc cũ hơn ROI, rồi trả về số frame."""
+    roi_path, video_path = Path(roi_path), Path(video_path)
+    if video_path.is_file() and video_path.stat().st_mtime_ns >= roi_path.stat().st_mtime_ns:
+        return _roi_frame_count(roi_path)
+    # Ghi vào file tạm rồi đổi tên: lần chạy bị ngắt không để lại .avi dở dang.
+    temp_path = video_path.with_name(f".{video_path.stem}.{os.getpid()}.tmp.avi")
+    try:
+        frame_count = write_roi_video(roi_path, temp_path)
+        os.replace(str(temp_path), str(video_path))
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+    return frame_count
+
+
+def prepare_split(manifest_path, split_name, data_dir, avi_cache_dir=None):
     if split_name not in {"train", "valid"}:
         raise ValueError(f"Unsupported Fairseq split: {split_name!r}")
     project_split = "val" if split_name == "valid" else "train"
     rows = _read_manifest(manifest_path, split=project_split, require_frames=True)
     data_dir = Path(data_dir).resolve()
-    roi_dir = data_dir / "roi"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    roi_dir = Path(avi_cache_dir).resolve() if avi_cache_dir else data_dir / "roi"
     roi_dir.mkdir(parents=True, exist_ok=True)
 
     tsv_lines = [roi_dir.as_posix()]
     transcripts = []
     for index, row in enumerate(rows):
         clip_id = row["id"]
-        transcript = row["transcript"].strip()
-        if not transcript or "\n" in transcript or "\r" in transcript:
+        if "\n" in row["transcript"] or "\r" in row["transcript"]:
+            raise ValueError(f"{manifest_path}: expected one transcript line for {clip_id!r}")
+        transcript = normalize_label(row["transcript"])
+        if not transcript:
             raise ValueError(f"{manifest_path}: expected one transcript line for {clip_id!r}")
         try:
             expected_frames = int(row["num_frames"])
         except (TypeError, ValueError) as error:
             raise ValueError(f"{manifest_path}: invalid num_frames for {clip_id!r}") from error
 
-        video_name = f"{split_name}/{index:06d}.avi"
-        frame_count = write_roi_video(ROOT / row["roi_path"], roi_dir / video_name)
+        roi_path = ROOT / row["roi_path"]
+        if avi_cache_dir:
+            video_name = cache_video_name(row["roi_path"])
+            (roi_dir / video_name).parent.mkdir(parents=True, exist_ok=True)
+            frame_count = cached_roi_video(roi_path, roi_dir / video_name)
+        else:
+            video_name = f"{split_name}/{index:06d}.avi"
+            frame_count = write_roi_video(roi_path, roi_dir / video_name)
         if frame_count != expected_frames:
             raise ValueError(
                 f"{manifest_path}: {clip_id!r} has {frame_count} ROI frames, "
@@ -124,7 +192,7 @@ def build_tokenizer(train_wrd, data_dir, vocab_size=1000):
     prefix = Path(data_dir) / "tokenizer"
     with Path(train_wrd).open(encoding="utf-8") as file:
         spm.SentencePieceTrainer.Train(
-            sentence_iterator=(line.strip().lower() for line in file),
+            sentence_iterator=(normalize_label(line) for line in file),
             model_prefix=str(prefix),
             model_type="unigram",
             vocab_size=vocab_size,
@@ -161,6 +229,13 @@ def run_training(cfg, data_dir, tokenizer_path, run_dir):
     freeze_updates = train["freeze_finetune_updates"]
     if not 0 <= warmup_steps < max_update or not 0 <= freeze_updates < max_update:
         raise ValueError("Warmup and encoder freeze updates must be in [0, max_update)")
+    batch_size = train.get("batch_size")
+    max_tokens = train.get("max_tokens")
+    if batch_size is None and max_tokens is None:
+        raise ValueError("Set train.batch_size, train.max_tokens or both")
+    for name, value in (("batch_size", batch_size), ("max_tokens", max_tokens)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            raise ValueError(f"train.{name} must be a positive integer or null, got {value!r}")
 
     user_dir = Path(cfg["avhubert_user_dir"])
     recipe_path = user_dir / "conf" / "finetune" / f"{cfg['fairseq_recipe']}.yaml"
@@ -184,8 +259,9 @@ def run_training(cfg, data_dir, tokenizer_path, run_dir):
         max_sample_size=None,
     )
     fairseq_cfg["dataset"].update(
-        batch_size=train["batch_size"],
-        max_tokens=None,
+        # max_tokens tính theo frame video; batch_size (nếu có) chặn thêm số clip mỗi batch.
+        batch_size=batch_size,
+        max_tokens=max_tokens,
         num_workers=train["num_workers"],
         required_batch_size_multiple=1,
         validate_interval=1,
@@ -304,6 +380,8 @@ def main():
     cfg = load_config(args.config)
     for name in ("train_manifest", "val_manifest", "test_manifest", "encoder_checkpoint", "avhubert_user_dir"):
         cfg[name] = str((ROOT / cfg[name]).resolve())
+    if cfg.get("avi_cache_dir"):
+        cfg["avi_cache_dir"] = str((ROOT / cfg["avi_cache_dir"]).resolve())
     device = torch.device(cfg["device"])
     if device.type not in {"cpu", "cuda"}:
         raise ValueError(f"Unsupported device: {device}")
@@ -324,8 +402,9 @@ def main():
 
     data_dir = run_dir / "fairseq"
     with profile_phase("cpu") as preprocess_stats:
-        _, train_wrd = prepare_split(cfg["train_manifest"], "train", data_dir)
-        prepare_split(cfg["val_manifest"], "valid", data_dir)
+        avi_cache_dir = cfg.get("avi_cache_dir")
+        _, train_wrd = prepare_split(cfg["train_manifest"], "train", data_dir, avi_cache_dir)
+        prepare_split(cfg["val_manifest"], "valid", data_dir, avi_cache_dir)
         tokenizer_path = build_tokenizer(train_wrd, data_dir, cfg["vocab_size"])
 
     best_path, train_stats = run_training(cfg, data_dir, tokenizer_path, run_dir)

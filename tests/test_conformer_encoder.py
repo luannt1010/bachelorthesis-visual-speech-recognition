@@ -5,12 +5,13 @@ from unittest.mock import patch
 import torch
 from torch.nn import functional as F
 
-from src.models.decoder.conformer_encoder import (
+from src.models.encoder.conformer_encoder import (
     ConformerBlock,
     ConformerEncoder,
     ConvModule,
     FFN,
     MHA,
+    MaskedBatchNorm1d,
 )
 from src.models.decoder.rnn_decoder import RNNDecoder
 
@@ -47,7 +48,7 @@ class TestConformerComponents(unittest.TestCase):
         )
 
     def test_conv_matches_depthwise_reference_with_one_residual(self):
-        conv = ConvModule(d_model=self.d_model, dropout_rate=0.0).eval()
+        conv = ConvModule(d_model=self.d_model, dropout_rate=0.0, kernel_size=5).eval()
         self.assertEqual(conv.depthwise_conv.groups, self.d_model)
         self.assertEqual(conv.depthwise_conv.kernel_size, (5,))
 
@@ -55,7 +56,9 @@ class TestConformerComponents(unittest.TestCase):
         a, b = conv.pointwise_conv1(channels_first).chunk(2, dim=1)
         gated = (a * torch.sigmoid(b)).masked_fill(~self.enc_mask[:, None, :], 0.0)
         filtered = conv.depthwise_conv(gated)
-        projected = conv.pointwise_conv2(F.silu(conv.batch_norm(filtered)))
+        # Eval dùng running stats; frame padding được đặt về 0 sau BatchNorm.
+        normalized = conv.batch_norm(filtered).masked_fill(~self.enc_mask[:, None, :], 0.0)
+        projected = conv.pointwise_conv2(F.silu(normalized))
         expected = self.x + projected.transpose(1, 2)
 
         out = conv(self.x, self.enc_mask)
@@ -273,3 +276,81 @@ class TestConformerEncoder(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestConformerP2Fixes(unittest.TestCase):
+    """Kernel cấu hình được và BatchNorm không tính frame padding (TASK_P2, TV3)."""
+
+    def setUp(self):
+        self.d_model = 6
+        generator = torch.Generator().manual_seed(7)
+        self.x = torch.randn(2, 6, self.d_model, generator=generator)
+        self.enc_mask = torch.tensor(
+            [[True, True, True, True, True, True], [True, True, True, False, False, False]]
+        )
+
+    def test_kernel_size_defaults_to_15_is_configurable_and_must_be_odd(self):
+        self.assertEqual(ConvModule(d_model=4).depthwise_conv.kernel_size, (15,))
+        for kernel in (15, 21, 31):
+            with self.subTest(kernel=kernel):
+                conv = ConvModule(d_model=4, kernel_size=kernel)
+                self.assertEqual(conv.depthwise_conv.kernel_size, (kernel,))
+                self.assertEqual(conv.depthwise_conv.padding, (kernel // 2,))
+        encoder = ConformerEncoder(d_vis=3, d_model=4, num_layers=2, num_heads=1, conv_kernel_size=31)
+        for block in encoder.blocks:
+            self.assertEqual(block.conv_module.depthwise_conv.kernel_size, (31,))
+        for bad in (0, 4, 16):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ConvModule(d_model=4, kernel_size=bad)
+
+    def test_old_import_path_still_points_to_the_encoder_module(self):
+        from src.models.decoder import conformer_encoder as old_module
+
+        self.assertIs(old_module.ConformerEncoder, ConformerEncoder)
+        self.assertIs(old_module.ConvModule, ConvModule)
+
+    def test_masked_batch_norm_train_stats_use_only_valid_frames(self):
+        masked = MaskedBatchNorm1d(self.d_model, momentum=0.5).train()
+        reference = torch.nn.BatchNorm1d(self.d_model, momentum=0.5).train()
+        x = self.x.transpose(1, 2).clone()  # (B, C, T)
+        x[1, :, 3:] = 100.0  # padding rất lớn: BatchNorm thường sẽ lệch hẳn
+
+        out = masked(x, self.enc_mask)
+        valid_frames = x.transpose(1, 2)[self.enc_mask]  # (N_valid, C)
+        expected = reference(valid_frames)
+
+        torch.testing.assert_close(out.transpose(1, 2)[self.enc_mask], expected)
+        self.assertEqual(torch.count_nonzero(out.transpose(1, 2)[~self.enc_mask]).item(), 0)
+        torch.testing.assert_close(masked.running_mean, reference.running_mean)
+        torch.testing.assert_close(masked.running_var, reference.running_var)
+        self.assertEqual(masked.num_batches_tracked.item(), 1)
+
+    def test_masked_batch_norm_without_mask_and_in_eval_matches_batch_norm(self):
+        masked = MaskedBatchNorm1d(self.d_model)
+        reference = torch.nn.BatchNorm1d(self.d_model)
+        reference.load_state_dict(masked.state_dict())
+        x = self.x.transpose(1, 2)
+        torch.testing.assert_close(masked.train()(x), reference.train()(x))
+        masked.eval(), reference.eval()
+        expected = reference(x).masked_fill(~self.enc_mask[:, None, :], 0.0)
+        torch.testing.assert_close(masked(x, self.enc_mask), expected)
+
+    def test_train_mode_valid_outputs_do_not_depend_on_padding(self):
+        torch.manual_seed(0)
+        encoder = ConformerEncoder(
+            d_vis=self.d_model, d_model=8, num_layers=2, num_heads=2,
+            dropout_rate=0.0, conv_kernel_size=5,
+        ).train()
+        out_lens = torch.tensor([6, 3])
+        feats = self.x.clone()
+        more_padding = torch.cat((feats, torch.full((2, 4, self.d_model), 9.0)), dim=1)
+        changed = feats.clone()
+        changed[1, 3:] = -50.0
+
+        base, mask = encoder(feats, out_lens)
+        padded, padded_mask = encoder(more_padding, out_lens)
+        changed_out, _ = encoder(changed, out_lens)
+
+        torch.testing.assert_close(padded[:, :6][mask], base[mask])
+        torch.testing.assert_close(changed_out[mask], base[mask])
+        self.assertEqual(torch.count_nonzero(padded[~padded_mask]).item(), 0)

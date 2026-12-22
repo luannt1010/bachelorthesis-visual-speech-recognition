@@ -8,7 +8,33 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = ("b0_gru", "b0_lstm", "b1")
+MODELS = ("b0_gru", "b0_lstm", "p0", "p1", "b1")
+DEFAULT_MODELS = ("b0_gru", "b0_lstm", "b1")
+DEFAULT_CONFIGS = {
+    "b0_gru": "configs/b0_gru.yaml",
+    "b0_lstm": "configs/b0_lstm.yaml",
+    "p0": "configs/p0_conformer.yaml",
+    "p1": "configs/p1_vit_conformer.yaml",
+    "b1": "configs/b1_finetune.yaml",
+}
+
+
+def _check_model_config(model, cfg, config_path):
+    """Không để config của P0 chạy dưới tên B0 hoặc ngược lại."""
+    model_cfg = cfg.get("model") or {}
+    frontend = str((model_cfg.get("frontend") or {}).get("type", "conv3d_2d")).lower()
+    encoder = str((model_cfg.get("encoder") or {}).get("type", "bigru")).lower()
+    cell = str((model_cfg.get("decoder") or {}).get("cell_type", "gru")).lower()
+    if model in ("b0_gru", "b0_lstm"):
+        ok = frontend != "video_vit" and encoder == "bigru" and cell == model.split("_")[-1]
+    elif model == "p0":
+        ok = frontend != "video_vit" and encoder == "conformer"
+    else:
+        ok = frontend == "video_vit"
+    if not ok:
+        raise ValueError(
+            f"{config_path}: frontend={frontend}, encoder={encoder}, decoder={cell} does not match {model}"
+        )
 
 
 def _repo_path(path):
@@ -30,9 +56,7 @@ def build_jobs(model_configs, seeds, runs_dir, manifests, b0_python, b1_python):
             exp_name = cfg["experiment"]["name"]
             if not exp_name or Path(exp_name).name != exp_name or exp_name.startswith("."):
                 raise ValueError(f"Invalid experiment name: {exp_name!r}")
-            base_cfg = cfg["model"]["decoder"]
-            if base_cfg["cell_type"].lower() != model.split("_")[-1]:
-                raise ValueError(f"{config_path}: decoder does not match {model}")
+            _check_model_config(model, cfg, config_path)
             cfg["data"].update(manifests)
             cfg["experiment"]["trained_data"] = Path(manifests["train_manifest"]).stem
             cfg["experiment"]["runs_dir"] = str(runs_dir)
@@ -124,12 +148,11 @@ def evaluate_job(job, split, command_template, dry_run=False):
 
 def get_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--models", choices=MODELS, nargs="+", default=MODELS)
+    parser.add_argument("--models", choices=MODELS, nargs="+", default=list(DEFAULT_MODELS))
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--runs-dir", type=Path)
     for model in MODELS:
-        default = "configs/b1_finetune.yaml" if model == "b1" else f"configs/{model}.yaml"
-        parser.add_argument(f"--{model.replace('_', '-')}-config", type=Path, default=Path(default))
+        parser.add_argument(f"--{model.replace('_', '-')}-config", type=Path, default=Path(DEFAULT_CONFIGS[model]))
     parser.add_argument("--train-manifest", default="data/manifests/train_5h.tsv")
     parser.add_argument("--val-manifest", default="data/manifests/val.tsv")
     parser.add_argument("--test-manifest", default="data/manifests/test.tsv")

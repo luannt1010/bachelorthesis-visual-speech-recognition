@@ -29,6 +29,15 @@ def write_manifest(path, rows):
     return path
 
 
+def fake_video_writer(frames=3):
+    """Thay write_roi_video: ghi một file giả và trả về số frame."""
+    def write(roi_path, video_path):
+        Path(video_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(video_path).write_bytes(b"avi")
+        return frames
+    return write
+
+
 class TestFinetuneB1(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -105,7 +114,7 @@ class TestFinetuneB1(unittest.TestCase):
 
     def test_prepare_split_keeps_clip_order_and_writes_utf8_lf_labels(self):
         manifest = write_manifest(self.root / "val.tsv", [
-            ("00002", self.roi_path, "  Héllo World  ", 3, "val"),
+            ("00002", self.roi_path, "  He\u0301llo   World  ", 3, "val"),
             ("00001", self.roi_path, "Another clip", 3, "val"),
         ])
         with patch.object(finetune_b1, "write_roi_video", return_value=3) as write_video:
@@ -119,7 +128,8 @@ class TestFinetuneB1(unittest.TestCase):
             "00002\tvalid/000000.avi\tunused.wav\t3\t0",
             "00001\tvalid/000001.avi\tunused.wav\t3\t0",
         ])
-        self.assertEqual(wrd_path.read_bytes(), "Héllo World\nAnother clip\n".encode("utf-8"))
+        # NFC (e + dấu sắc rời -> é), chữ thường, gộp khoảng trắng: khớp với tokenizer.
+        self.assertEqual(wrd_path.read_bytes(), "h\u00e9llo world\nanother clip\n".encode("utf-8"))
         self.assertEqual(write_video.call_args_list, [
             call(self.roi_path, roi_dir / "valid" / "000000.avi"),
             call(self.roi_path, roi_dir / "valid" / "000001.avi"),
@@ -138,7 +148,7 @@ class TestFinetuneB1(unittest.TestCase):
 
     def test_tokenizer_uses_train_labels_and_writes_matching_dictionary(self):
         train_wrd = self.root / "train.wrd"
-        train_wrd.write_text("Héllo WORLD\nSecond Clip\n", encoding="utf-8")
+        train_wrd.write_text("He\u0301llo WORLD\nSecond   Clip\n", encoding="utf-8")
         (self.root / "valid.wrd").write_text("VALIDATION ONLY\n", encoding="utf-8")
         spm = Mock()
         processor = spm.SentencePieceProcessor.return_value
@@ -147,7 +157,7 @@ class TestFinetuneB1(unittest.TestCase):
         processor.IdToPiece.side_effect = pieces.__getitem__
 
         def check_training(**kwargs):
-            self.assertEqual(list(kwargs["sentence_iterator"]), ["héllo world", "second clip"])
+            self.assertEqual(list(kwargs["sentence_iterator"]), ["h\u00e9llo world", "second clip"])
             self.assertEqual(kwargs["vocab_size"], 64)
             self.assertEqual([kwargs[name] for name in ("bos_id", "pad_id", "eos_id", "unk_id")], [0, 1, 2, 3])
 
@@ -243,6 +253,7 @@ class TestFinetuneB1(unittest.TestCase):
         initial_checkpoint.touch()
         cfg.update(
             device="cpu", run_dir=str(self.root / "unused"), encoder_checkpoint=str(initial_checkpoint),
+            avi_cache_dir=str(self.root / "avi_cache"),
             train_manifest=str(self.manifest("train")),
             val_manifest=str(self.manifest("val", "00002", "Validation reference")),
             test_manifest=str(self.manifest("test", "00003", "Test reference")),
@@ -264,7 +275,7 @@ class TestFinetuneB1(unittest.TestCase):
         argv = ["finetune_b1", "--config", str(config_path), "--out_dir", str(self.run_dir)]
         with patch.object(sys, "argv", argv), \
              patch.object(finetune_b1, "seed_everything") as seed, \
-             patch.object(finetune_b1, "write_roi_video", return_value=3), \
+             patch.object(finetune_b1, "write_roi_video", side_effect=fake_video_writer()), \
              patch.object(finetune_b1, "build_tokenizer", return_value=tokenizer_path) as tokenizer, \
              patch.object(finetune_b1, "run_training", return_value=(best_path, {
                  "elapsed_sec": 5.0, "peak_vram_mb": 6.0,
@@ -299,6 +310,84 @@ class TestFinetuneB1(unittest.TestCase):
             "infer_sec": 0.5,
             "params": 3,
         })
+
+
+class TestFinetuneB1P2(unittest.TestCase):
+    """NFC, cache .avi dùng chung giữa các seed và max_tokens (TASK_P2, TV3)."""
+
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.roi_path = self.root / "clip.npy"
+        np.save(self.roi_path, np.zeros((3, 96, 96), dtype=np.uint8), allow_pickle=False)
+        self.cache = self.root / "avi_cache"
+
+    def test_normalize_label_composes_lowercases_and_collapses_spaces(self):
+        self.assertEqual(finetune_b1.normalize_label("  XIN  CHA\u0300O\tBA\u0323N "), "xin chào bạn")
+        self.assertEqual(finetune_b1.normalize_label("Ti\u00ea\u0301ng Vi\u00ea\u0323t"), "tiếng việt")
+
+    def test_cache_video_name_mirrors_the_roi_tree(self):
+        self.assertEqual(
+            finetune_b1.cache_video_name("data/processed/roi/vicocktail/train/spk/clip_1.npy"),
+            "vicocktail/train/spk/clip_1.avi",
+        )
+        self.assertEqual(finetune_b1.cache_video_name("other/clip.npy"), "other/clip.avi")
+        external = finetune_b1.cache_video_name(str(self.roi_path))
+        self.assertTrue(external.startswith("_external/") and external.endswith(".avi"))
+
+    def test_two_runs_share_cached_videos_and_rewrite_only_stale_ones(self):
+        manifest = write_manifest(self.root / "train.tsv", [("00001", self.roi_path, "a", 3, "train")])
+        with patch.object(finetune_b1, "write_roi_video", side_effect=fake_video_writer()) as write:
+            first_tsv, _ = finetune_b1.prepare_split(manifest, "train", self.root / "run1", self.cache)
+            second_tsv, _ = finetune_b1.prepare_split(manifest, "train", self.root / "run2", self.cache)
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(first_tsv.read_text(encoding="utf-8"), second_tsv.read_text(encoding="utf-8"))
+            root_line, clip_line = first_tsv.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(root_line, self.cache.as_posix())
+            self.assertTrue((Path(root_line) / clip_line.split("\t")[1]).is_file())
+            self.assertFalse(any(self.cache.rglob("*.tmp.avi")))
+
+            # ROI được trích lại (mới hơn .avi) -> ghi lại .avi.
+            video = Path(root_line) / clip_line.split("\t")[1]
+            stamp = video.stat().st_mtime_ns + 10**9
+            os.utime(self.roi_path, ns=(stamp, stamp))
+            finetune_b1.prepare_split(manifest, "train", self.root / "run3", self.cache)
+            self.assertEqual(write.call_count, 2)
+
+    def test_failed_write_leaves_no_cached_video(self):
+        manifest = write_manifest(self.root / "train.tsv", [("00001", self.roi_path, "a", 3, "train")])
+
+        def broken(roi_path, video_path):
+            Path(video_path).write_bytes(b"partial")
+            raise RuntimeError("disk full")
+
+        with patch.object(finetune_b1, "write_roi_video", side_effect=broken):
+            with self.assertRaises(RuntimeError):
+                finetune_b1.prepare_split(manifest, "train", self.root / "run", self.cache)
+        self.assertEqual([p for p in self.cache.rglob("*") if p.is_file()], [])
+
+    def test_max_tokens_is_passed_to_fairseq_and_one_batch_limit_is_required(self):
+        case = TestFinetuneB1("test_training_passes_ssl_checkpoint_and_uses_validation_best")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        cfg = case.training_config()
+        cfg["train"] = dict(cfg["train"], batch_size=None, max_tokens=1000)
+        seen = {}
+
+        def train(command, *, cwd, check):
+            seen.update(load_config(command[6])["dataset"])
+            (case.data_dir / "checkpoint_best.pt").write_bytes(b"best")
+            write_json(command[7], {"elapsed_sec": 1.0, "peak_vram_mb": None})
+
+        with patch.object(finetune_b1.subprocess, "run", side_effect=train):
+            finetune_b1.run_training(cfg, case.data_dir, case.data_dir / "tok.model", case.run_dir)
+        self.assertEqual(seen["max_tokens"], 1000)
+        self.assertIsNone(seen["batch_size"])
+
+        cfg["train"] = dict(cfg["train"], batch_size=None, max_tokens=None)
+        with self.assertRaisesRegex(ValueError, "batch_size, train.max_tokens"):
+            finetune_b1.run_training(cfg, case.data_dir, case.data_dir / "tok.model", case.run_dir)
 
 
 @unittest.skipUnless(os.environ.get("B1_FINETUNE_SMOKE") == "1", "Set B1_FINETUNE_SMOKE=1 for OpenCV and SentencePiece smoke")

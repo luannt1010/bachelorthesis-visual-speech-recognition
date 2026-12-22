@@ -26,5 +26,6 @@ Thumbs.db
 # Datasets, checkpoints, and generated experiment outputs
 /data/raw/
 /data/processed/
+/data/cache/
 /checkpoints/
 /runs/
