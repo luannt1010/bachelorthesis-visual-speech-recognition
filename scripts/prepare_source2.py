@@ -19,17 +19,17 @@ Ví dụ chạy:
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -40,10 +40,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.data.sources import (
     MANIFEST_COLUMNS,
-    normalize_transcript,
     safe_filename_component,
     write_manifest_tsv_rows,
 )
+from src.eval.metrics import normalize_text
 from src.preprocess.mouth_roi import (
     DEFAULT_ROI_SIZE,
     DEFAULT_TARGET_FPS,
@@ -51,7 +51,11 @@ from src.preprocess.mouth_roi import (
 )
 from src.utils.io import write_json
 
-_NON_VI_ASCII_RE = re.compile(r"[fjwzFJWZ0-9]")
+_VI_ALLOWED_CHARS = frozenset(
+    " abcdeghiklmnopqrstuvxy"
+    "àáâãèéêìíòóôõùúýăđĩũơư"
+    "ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
+)
 _YTDLP_INTERMEDIATE_RE = re.compile(r"\.f\d+\.[^.]+$", re.IGNORECASE)
 
 
@@ -77,6 +81,12 @@ def _resolve_manifest_path(path_str: str) -> Path:
     return REPO_ROOT / path
 
 
+def _normalize_source_ref(url_or_path: str) -> str:
+    if url_or_path.startswith(("http://", "https://")):
+        return url_or_path
+    return _resolve_path_from_repo(url_or_path).as_posix()
+
+
 def _video_identity(video_path: Path, url_or_path: str) -> str:
     if url_or_path.startswith(("http://", "https://")):
         return url_or_path
@@ -84,10 +94,10 @@ def _video_identity(video_path: Path, url_or_path: str) -> str:
 
 
 def is_clean_vietnamese_transcript(text: str, *, min_words: int = 2) -> bool:
-    """Kiểm tra transcript thuần tiếng Việt NFC, không chứa ký tự ngoại lai/số."""
+    """Kiểm tra transcript thuần tiếng Việt NFC (chỉ chứa ký tự thuộc vocab và khoảng trắng)."""
     if not text:
         return False
-    if _NON_VI_ASCII_RE.search(text):
+    if not all(ch in _VI_ALLOWED_CHARS for ch in text):
         return False
     words = text.split()
     return len(words) >= min_words
@@ -112,7 +122,8 @@ def read_sources_csv(csv_path: Path) -> list[dict[str, str]]:
             if not speaker_id:
                 raise ValueError(f"{csv_path}: empty speaker_id for {url_or_path!r}")
             norm_speaker = safe_filename_component(speaker_id)
-            dedup_key = (url_or_path, norm_speaker)
+            canonical_ref = _normalize_source_ref(url_or_path)
+            dedup_key = (canonical_ref, norm_speaker)
             if dedup_key in seen_keys:
                 continue
             seen_keys.add(dedup_key)
@@ -143,11 +154,30 @@ def _download_or_resolve_video(
         return local
 
     raw_videos_dir.mkdir(parents=True, exist_ok=True)
-    url_hash = hashlib.sha1(url_or_path.encode("utf-8")).hexdigest()[:10]
+    video_exts = {".mp4", ".mkv", ".webm", ".mov"}
+    url_hash = hashlib.sha1(url_or_path.encode()).hexdigest()[:10]
     out_template = raw_videos_dir / f"{speaker_id}_{url_hash}.%(ext)s"
     expected_mp4 = raw_videos_dir / f"{speaker_id}_{url_hash}.mp4"
+    existing_candidates: list[Path] = []
     if expected_mp4.is_file():
-        return expected_mp4
+        existing_candidates.append(expected_mp4)
+    else:
+        existing_candidates = sorted(
+            p
+            for p in raw_videos_dir.glob(f"{speaker_id}_{url_hash}.*")
+            if p.suffix.lower() in video_exts
+            and not _YTDLP_INTERMEDIATE_RE.search(p.name)
+            and p.is_file()
+        )
+    if existing_candidates:
+        existing = existing_candidates[0]
+        try:
+            cached_height = _check_video_height(existing)
+        except Exception:  # noqa: BLE001 - corrupt cached file should be re-downloaded
+            cached_height = 0
+        if cached_height >= min_height:
+            return existing
+        existing.unlink(missing_ok=True)
 
     try:
         import yt_dlp
@@ -158,18 +188,15 @@ def _download_or_resolve_video(
 
     has_ffmpeg = shutil.which("ffmpeg") is not None
     if has_ffmpeg:
-        # Dùng format không khóa container (`bv*+ba/b`) vì merge_output_format sẽ đóng gói sang mp4.
+        # Dùng format không khóa container (`bv*+ba`) vì merge_output_format sẽ đóng gói sang mp4.
         fmt = (
             f"bv*[height>={min_height}][height<=720]+ba/"
             f"bv*[height>={min_height}]+ba/"
-            f"b[height>={min_height}]/"
-            "bv*+ba/b"
+            f"b[height>={min_height}]"
         )
     else:
         # Không có ffmpeg thì không thể ghép bv*+ba; dùng luồng progressive đơn.
         fmt = f"b[height>={min_height}][height<=720]/b[height>={min_height}]/b"
-
-    video_exts = {".mp4", ".mkv", ".webm", ".mov"}
     has_cookies = bool(cookies_from_browser or cookies_file)
     if has_cookies:
         client_strategies: list[tuple[dict[str, Any], bool]] = [
@@ -287,7 +314,7 @@ def _check_clip_single_frontal_face(
     cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
     classifier = cv2.CascadeClassifier(str(cascade_path))
     if classifier.empty():
-        return True, "ok"
+        raise RuntimeError(f"Failed to load OpenCV Haar cascade: {cascade_path}")
 
     cap = cv2.VideoCapture(str(clip_path))
     if not cap.isOpened():
@@ -296,8 +323,8 @@ def _check_clip_single_frontal_face(
     orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1)
     orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1)
     scale = min(1.0, float(max_detect_width) / max(orig_w, 1))
-    det_w = max(1, int(round(orig_w * scale)))
-    det_h = max(1, int(round(orig_h * scale)))
+    det_w = max(1, round(orig_w * scale))
+    det_h = max(1, round(orig_h * scale))
 
     frame_boxes: list[list[tuple[int, int, int, int]]] = []
     idx = 0
@@ -376,25 +403,30 @@ def _cut_clip(
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     scale = min(1.0, float(max_clip_height) / max(height, 1))
-    out_w = max(2, (int(round(width * scale)) // 2) * 2)
-    out_h = max(2, (int(round(height * scale)) // 2) * 2)
+    out_w = max(2, (round(width * scale) // 2) * 2)
+    out_h = max(2, (round(height * scale) // 2) * 2)
     cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(dst_clip), fourcc, src_fps, (out_w, out_h))
+    if not writer.isOpened():
+        cap.release()
+        raise RuntimeError(f"Cannot open VideoWriter for clip: {dst_clip}")
     end_ms = end_sec * 1000.0
-    while True:
-        pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-        if pos_ms > end_ms:
-            break
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if scale < 1.0:
-            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
-        writer.write(frame)
-    writer.release()
-    cap.release()
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+            if pos_ms > end_ms:
+                break
+            if scale < 1.0:
+                frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            writer.write(frame)
+    finally:
+        writer.release()
+        cap.release()
     return dst_clip
 
 
@@ -473,6 +505,7 @@ def _transcribe_segments_cached(
     cache_meta = {
         "video": video_identity or str(video_path.resolve()),
         "whisper_model": whisper_model_name,
+        "beam_size": beam_size,
         "min_duration": min_duration,
         "max_duration": max_duration,
         "min_avg_logprob": min_avg_logprob,
@@ -515,7 +548,7 @@ def _transcribe_segments_cached(
         if float(seg.avg_logprob) < min_avg_logprob or float(seg.no_speech_prob) > max_no_speech_prob:
             rejected["low_confidence"] += 1
             continue
-        text = normalize_transcript(seg.text, lowercase=True)
+        text = normalize_text(seg.text, lowercase=True, strip_punctuation=True)
         if not text:
             rejected["empty_transcript"] += 1
             continue
@@ -548,6 +581,7 @@ def _process_single_segment(
     allow_multi_face: bool,
     max_face_jump: float,
     max_missing_face_ratio: float,
+    detector: str = "mediapipe",
     resume: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     seg_meta = {
@@ -557,6 +591,7 @@ def _process_single_segment(
         "allow_multi_face": bool(allow_multi_face),
         "max_face_jump": float(max_face_jump),
         "max_missing_face_ratio": float(max_missing_face_ratio),
+        "detector": detector,
     }
     meta_path = roi_path.with_suffix(".json")
 
@@ -592,6 +627,8 @@ def _process_single_segment(
         )
         if not ok_face:
             clip_path.unlink(missing_ok=True)
+            roi_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
             return None, reason
 
     roi, meta = extract_mouth_roi_from_video(
@@ -599,10 +636,13 @@ def _process_single_segment(
         target_fps=DEFAULT_TARGET_FPS,
         roi_size=DEFAULT_ROI_SIZE,
         precropped_lip_roi=False,
+        detector=detector,
     )
     missing_ratio = float(meta.get("missing_face_ratio", 1.0))
     if missing_ratio >= max_missing_face_ratio or roi.shape[0] <= 0:
         clip_path.unlink(missing_ok=True)
+        roi_path.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
         return None, "high_missing_face_ratio"
 
     _save_npy_atomic(roi_path, roi)
@@ -627,50 +667,9 @@ def _process_single_segment(
 
 
 def _source_cache_key(url_or_path: str, speaker_id: str) -> str:
-    url_hash = hashlib.sha1(url_or_path.encode("utf-8")).hexdigest()[:10]
+    canonical_ref = _normalize_source_ref(url_or_path)
+    url_hash = hashlib.sha1(canonical_ref.encode()).hexdigest()[:10]
     return f"{speaker_id}_{url_hash}"
-
-
-def _load_completed_speakers_from_manifest(
-    manifest_path: Path,
-    *,
-    root_dir: Path | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Đọc manifest cũ (nếu có) và gom các dòng hợp lệ còn tồn tại file `.npy` theo `speaker_id`."""
-    if not manifest_path.is_file():
-        return {}
-    base_dir = root_dir if root_dir is not None else REPO_ROOT
-    by_speaker: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
-    with manifest_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        if not reader.fieldnames or not all(col in reader.fieldnames for col in MANIFEST_COLUMNS):
-            return {}
-        for row in reader:
-            speaker_id = (row.get("speaker_id") or "").strip()
-            roi_rel = (row.get("roi_path") or "").strip()
-            if not speaker_id or not roi_rel:
-                continue
-            roi_file = Path(roi_rel) if Path(roi_rel).is_absolute() else (base_dir / roi_rel)
-            if not roi_file.is_file():
-                continue
-            try:
-                num_frames = int(row["num_frames"])
-                duration_sec = float(row["duration_sec"])
-            except (TypeError, ValueError):
-                continue
-            by_speaker[speaker_id].append(
-                {
-                    "id": (row.get("id") or "").strip(),
-                    "video_path": (row.get("video_path") or "").strip(),
-                    "roi_path": roi_rel,
-                    "num_frames": num_frames,
-                    "duration_sec": duration_sec,
-                    "speaker_id": speaker_id,
-                    "transcript": (row.get("transcript") or "").strip(),
-                    "split": (row.get("split") or "train").strip(),
-                }
-            )
-    return dict(by_speaker)
 
 
 def _write_progress_outputs(
@@ -679,7 +678,13 @@ def _write_progress_outputs(
     speaker_sec: defaultdict[str, float],
     rejected_counts: Counter[str],
 ) -> dict[str, Any]:
-    write_manifest_tsv_rows(out_manifest, MANIFEST_COLUMNS, manifest_rows)
+    if manifest_rows or not out_manifest.is_file():
+        write_manifest_tsv_rows(out_manifest, MANIFEST_COLUMNS, manifest_rows)
+    else:
+        print(
+            f"[Source2] [Warn] No valid clips collected; preserving existing manifest {out_manifest}",
+            flush=True,
+        )
     total_hours = sum(speaker_sec.values()) / 3600.0
     summary = {
         "total_clips": len(manifest_rows),
@@ -753,6 +758,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Allow wide-shot frames with >=2 faces (disabled by default).",
     )
+    parser.add_argument(
+        "--detector",
+        choices=("auto", "mediapipe", "opencv", "heuristic"),
+        default="mediapipe",
+        help="Face/mouth detector backend for ROI extraction (default: mediapipe).",
+    )
     parser.add_argument("--no-filter-non-vi", action="store_true")
     parser.add_argument(
         "--cookies-from-browser",
@@ -775,6 +786,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     sources = read_sources_csv(sources_path)
     if not sources:
         raise ValueError(f"No active sources found in {args.sources}")
+
+    if not args.allow_multi_face:
+        import cv2
+
+        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        if cv2.CascadeClassifier(str(cascade_path)).empty():
+            raise RuntimeError(f"Failed to load OpenCV Haar cascade: {cascade_path}")
 
     import torch
     from faster_whisper import WhisperModel
@@ -811,7 +829,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             break
 
         speaker_id = src["speaker_id"]
-        cache_key = _source_cache_key(src["url_or_path"], speaker_id)
+        canonical_ref = _normalize_source_ref(src["url_or_path"])
+        is_url = src["url_or_path"].startswith(("http://", "https://"))
+        cache_key = _source_cache_key(canonical_ref, speaker_id)
         if cache_key in processed_cache_keys:
             continue
         processed_cache_keys.add(cache_key)
@@ -819,8 +839,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         done_cache_path = cache_dir / f"{cache_key}_done.json"
         done_meta = {
             "speaker_id": speaker_id,
-            "url_or_path": src["url_or_path"],
+            "url_or_path": canonical_ref,
             "whisper_model": args.whisper_model,
+            "beam_size": args.beam_size,
+            "min_height": args.min_height,
             "min_duration": args.min_duration,
             "max_duration": args.max_duration,
             "min_avg_logprob": args.min_avg_logprob,
@@ -829,6 +851,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "allow_multi_face": args.allow_multi_face,
             "max_face_jump": args.max_face_jump,
             "max_missing_face_ratio": args.max_missing_face_ratio,
+            "detector": args.detector,
+            "roi_dir": str(roi_root),
+            "clips_dir": str(clips_dir),
         }
 
         if resume and done_cache_path.is_file():
@@ -871,16 +896,20 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             height = _check_video_height(video_path)
         except Exception as exc:  # noqa: BLE001 - skip unreadable video and continue batch
             print(f"  [Skip] Cannot inspect video for {speaker_id}: {exc}", flush=True)
+            if is_url:
+                video_path.unlink(missing_ok=True)
             rejected_counts["video_open_failed"] += 1
             continue
 
         if height < args.min_height:
             print(f"  [Skip] Resolution height={height} < {args.min_height}p", flush=True)
+            if is_url:
+                video_path.unlink(missing_ok=True)
             rejected_counts["low_resolution"] += 1
             continue
 
         vid_identity = _video_identity(video_path, src["url_or_path"])
-        vid_tag = hashlib.sha1(vid_identity.encode("utf-8")).hexdigest()[:6]
+        vid_tag = hashlib.sha1(vid_identity.encode()).hexdigest()[:6]
         cache_path = cache_dir / f"{speaker_id}_{vid_tag}_segments.json"
         try:
             segments, seg_rejected = _transcribe_segments_cached(
@@ -914,7 +943,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             future_to_meta = {}
             for seg_idx, seg in enumerate(segments):
                 seg_hash = hashlib.sha1(
-                    f"{seg['start']:.3f}_{seg['end']:.3f}".encode("utf-8")
+                    f"{seg['start']:.3f}_{seg['end']:.3f}".encode()
                 ).hexdigest()[:6]
                 clip_id = f"{speaker_id}_{vid_tag}_{seg_idx:04d}_{seg_hash}"
                 clip_path = clips_dir / speaker_id / f"{clip_id}.mp4"
@@ -930,14 +959,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     allow_multi_face=args.allow_multi_face,
                     max_face_jump=args.max_face_jump,
                     max_missing_face_ratio=args.max_missing_face_ratio,
+                    detector=args.detector,
                     resume=resume,
                 )
                 future_to_meta[fut] = (seg_idx, clip_path, roi_path)
 
-            done_count = 0
-            for fut in as_completed(future_to_meta):
+            for done_count, fut in enumerate(as_completed(future_to_meta), start=1):
                 seg_idx, clip_path, roi_path = future_to_meta[fut]
-                done_count += 1
                 try:
                     row, reject_reason = fut.result()
                 except Exception as exc:  # noqa: BLE001 - isolate bad segment and keep batch running

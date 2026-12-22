@@ -1,9 +1,11 @@
+import hashlib
 import json
-from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 import types
 import unittest
+from collections import Counter, defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -11,12 +13,13 @@ import numpy as np
 from scripts.prepare_source2 import (
     REPO_ROOT,
     _YTDLP_INTERMEDIATE_RE,
+    _check_clip_single_frontal_face,
     _download_or_resolve_video,
     _format_manifest_path,
-    _load_completed_speakers_from_manifest,
     _process_single_segment,
     _read_existing_roi_frames,
     _video_identity,
+    _write_progress_outputs,
     is_clean_vietnamese_transcript,
     is_single_continuous_face_sequence,
     parse_args,
@@ -32,6 +35,12 @@ class TestPrepareSource2(unittest.TestCase):
         self.assertFalse(is_clean_vietnamese_transcript("một"))
         self.assertFalse(is_clean_vietnamese_transcript("năm 2026 rồi"))
         self.assertFalse(is_clean_vietnamese_transcript("wifi bị lỗi"))
+        self.assertFalse(is_clean_vietnamese_transcript("xin chào, mọi người"))
+        self.assertFalse(is_clean_vietnamese_transcript("hôm nay."))
+        self.assertFalse(is_clean_vietnamese_transcript("bạn khỏe không?"))
+        self.assertFalse(is_clean_vietnamese_transcript("a & b"))
+        self.assertFalse(is_clean_vietnamese_transcript("nhạc nền ♪"))
+        self.assertFalse(is_clean_vietnamese_transcript("xin chào 你好"))
         self.assertFalse(is_clean_vietnamese_transcript(""))
 
     def test_read_sources_csv_skips_comments_and_normalizes_speaker(self):
@@ -58,6 +67,7 @@ class TestPrepareSource2(unittest.TestCase):
         self.assertEqual(args.beam_size, 2)
         self.assertEqual(args.workers, 4)
         self.assertEqual(args.target_hours, 4.2)
+        self.assertEqual(args.detector, "mediapipe")
         self.assertFalse(args.no_resume)
         self.assertIsNone(args.cookies_from_browser)
         self.assertIsNone(args.cookies)
@@ -72,23 +82,6 @@ class TestPrepareSource2(unittest.TestCase):
             np.save(bad_shape, np.zeros((10, 48, 48), dtype=np.uint8), allow_pickle=False)
             self.assertIsNone(_read_existing_roi_frames(bad_shape))
             self.assertIsNone(_read_existing_roi_frames(Path(tmpdir) / "missing.npy"))
-
-    def test_load_completed_speakers_from_manifest(self):
-        with TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            roi_ok = root / "ok.npy"
-            roi_ok.write_bytes(b"fake")
-            manifest = root / "source2.tsv"
-            manifest.write_text(
-                "id\tvideo_path\troi_path\tnum_frames\tduration_sec\tspeaker_id\ttranscript\tsplit\n"
-                "c1\tv1.mp4\tok.npy\t50\t2.0\ts2_tv2_pod01\txin chào\ttrain\n"
-                "c2\tv2.mp4\tmissing.npy\t50\t2.0\ts2_tv2_pod02\txin chào\ttrain\n",
-                encoding="utf-8",
-            )
-            grouped = _load_completed_speakers_from_manifest(manifest, root_dir=root)
-            self.assertEqual(list(grouped.keys()), ["s2_tv2_pod01"])
-            self.assertEqual(len(grouped["s2_tv2_pod01"]), 1)
-            self.assertEqual(grouped["s2_tv2_pod01"][0]["duration_sec"], 2.0)
 
     def test_is_single_continuous_face_sequence(self):
         ok, reason = is_single_continuous_face_sequence(
@@ -160,6 +153,7 @@ class TestPrepareSource2(unittest.TestCase):
                         "allow_multi_face": False,
                         "max_face_jump": 0.25,
                         "max_missing_face_ratio": 0.05,
+                        "detector": "mediapipe",
                     }
                 ),
                 encoding="utf-8",
@@ -177,6 +171,7 @@ class TestPrepareSource2(unittest.TestCase):
                     allow_multi_face=False,
                     max_face_jump=0.25,
                     max_missing_face_ratio=0.05,
+                    detector="mediapipe",
                     resume=True,
                 )
                 mock_cut.assert_not_called()
@@ -203,6 +198,7 @@ class TestPrepareSource2(unittest.TestCase):
                     allow_multi_face=False,
                     max_face_jump=0.25,
                     max_missing_face_ratio=0.05,
+                    detector="mediapipe",
                     resume=True,
                 )
                 mock_cut.assert_called_once()
@@ -211,6 +207,133 @@ class TestPrepareSource2(unittest.TestCase):
                 self.assertEqual(row2["num_frames"], 12)
                 saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved_meta["transcript"], "tạm biệt")
+                self.assertEqual(saved_meta["detector"], "mediapipe")
+
+    def test_process_single_segment_unlinks_stale_roi_and_sidecar_on_reject(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            clip_path = root / "clip.mp4"
+            roi_path = root / "clip.npy"
+            meta_path = roi_path.with_suffix(".json")
+            clip_path.write_bytes(b"clip")
+            roi_path.write_bytes(b"old-roi")
+            meta_path.write_text("{}", encoding="utf-8")
+
+            with (
+                patch("scripts.prepare_source2._cut_clip"),
+                patch(
+                    "scripts.prepare_source2._check_clip_single_frontal_face",
+                    return_value=(False, "multi_face_frame"),
+                ),
+            ):
+                row, reason = _process_single_segment(
+                    video_path=root / "src.mp4",
+                    speaker_id="spk1",
+                    clip_id="c1",
+                    seg={"start": 1.0, "end": 2.0, "transcript": "xin chào"},
+                    clip_path=clip_path,
+                    roi_path=roi_path,
+                    allow_multi_face=False,
+                    max_face_jump=0.25,
+                    max_missing_face_ratio=0.05,
+                    detector="mediapipe",
+                    resume=True,
+                )
+                self.assertIsNone(row)
+                self.assertEqual(reason, "multi_face_frame")
+                self.assertFalse(clip_path.exists())
+                self.assertFalse(roi_path.exists())
+                self.assertFalse(meta_path.exists())
+
+    def test_read_sources_csv_deduplicates_canonical_local_paths(self):
+        with TemporaryDirectory() as tmpdir:
+            vid = Path(tmpdir) / "lec.mp4"
+            vid.write_bytes(b"video")
+            csv_path = Path(tmpdir) / "sources.csv"
+            p_fwd = vid.resolve().as_posix()
+            p_back = str(vid.resolve())
+            csv_path.write_text(
+                "url_or_path,speaker_id,note\n"
+                f"{p_fwd},s2_tv2_spk01,fwd\n"
+                f"{p_back},s2_tv2_spk01,back\n",
+                encoding="utf-8",
+            )
+            rows = read_sources_csv(csv_path)
+            self.assertEqual(len(rows), 1)
+
+    def test_download_replaces_low_res_cache_and_reuses_valid_mkv(self):
+        captured_opts = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                captured_opts.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def download(self, urls):
+                out_tmpl = captured_opts[-1]["outtmpl"]
+                out_path = Path(out_tmpl.replace("%(ext)s", "mp4"))
+                out_path.write_bytes(b"new-hd-video")
+
+        fake_yt_dlp = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        url = "https://www.youtube.com/watch?v=lowres123"
+        url_hash = hashlib.sha1(url.encode()).hexdigest()[:10]
+        with TemporaryDirectory() as tmpdir:
+            raw_dir = Path(tmpdir)
+            low_mp4 = raw_dir / f"spk01_{url_hash}.mp4"
+            low_mp4.write_bytes(b"old-360p")
+
+            with (
+                patch.dict(sys.modules, {"yt_dlp": fake_yt_dlp}),
+                patch("scripts.prepare_source2.shutil.which", return_value="ffmpeg"),
+                patch("scripts.prepare_source2._check_video_height", return_value=360),
+            ):
+                res = _download_or_resolve_video(url, "spk01", raw_dir, min_height=720)
+                self.assertEqual(res, low_mp4)
+                self.assertEqual(res.read_bytes(), b"new-hd-video")
+                self.assertNotIn("/bv*+ba/b", captured_opts[0]["format"])
+
+            low_mp4.unlink()
+            valid_mkv = raw_dir / f"spk01_{url_hash}.mkv"
+            valid_mkv.write_bytes(b"hd-mkv")
+            captured_opts.clear()
+            with (
+                patch.dict(sys.modules, {"yt_dlp": fake_yt_dlp}),
+                patch("scripts.prepare_source2._check_video_height", return_value=720),
+            ):
+                res2 = _download_or_resolve_video(url, "spk01", raw_dir, min_height=720)
+                self.assertEqual(res2, valid_mkv)
+                self.assertEqual(len(captured_opts), 0)
+
+    def test_check_clip_single_frontal_face_raises_when_cascade_empty(self):
+        class EmptyClassifier:
+            def __init__(self, _path):
+                pass
+
+            def empty(self):
+                return True
+
+        fake_cv2 = types.SimpleNamespace(
+            data=types.SimpleNamespace(haarcascades="C:/missing"),
+            CascadeClassifier=EmptyClassifier,
+        )
+        with (
+            patch.dict(sys.modules, {"cv2": fake_cv2}),
+            self.assertRaises(RuntimeError),
+        ):
+            _check_clip_single_frontal_face(Path("dummy.mp4"))
+
+    def test_write_progress_outputs_preserves_existing_manifest_when_empty(self):
+        with TemporaryDirectory() as tmpdir:
+            manifest = Path(tmpdir) / "source2.tsv"
+            original = "id\tvideo_path\troi_path\tnum_frames\tduration_sec\tspeaker_id\ttranscript\tsplit\nc1\tv.mp4\tr.npy\t25\t1.0\tspk1\txin chào\ttrain\n"
+            manifest.write_text(original, encoding="utf-8")
+            _write_progress_outputs(manifest, [], defaultdict(float), Counter())
+            self.assertEqual(manifest.read_text(encoding="utf-8"), original)
 
     def test_format_manifest_path_inside_and_outside_repo(self):
         inside = REPO_ROOT / "data" / "processed" / "roi" / "sample.npy"
