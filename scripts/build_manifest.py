@@ -80,16 +80,16 @@ _VALID_VIETNAMESE_RIMES: frozenset[str] = frozenset(
         "oa", "oă", "oe", "oi", "oai", "oao", "oay", "oeo", "ôi", "ơi",
         "ua", "uă", "uâ", "ue", "uê", "ui", "uo", "uô", "uơ", "uy", "uya", "uyê", "uyu",
         "uây", "uôi", "uơi", "ưa", "ưi", "ưu", "ươ", "ươi", "ươu",
-        "ac", "ăc", "âc", "ec", "ic", "oc", "ôc", "uc", "ưc", "iêc", "oac", "oăc", "uôc", "ươc",
-        "ach", "êch", "ich", "oach", "uêch", "uych",
+        "ac", "ăc", "âc", "ec", "ic", "oc", "ôc", "uc", "ưc", "iêc", "oac", "oăc", "ooc", "ơc", "uôc", "ươc",
+        "ach", "êch", "ich", "oach", "uêch", "uych", "ych",
         "am", "ăm", "âm", "em", "êm", "im", "om", "ôm", "ơm", "um", "ưm", "iêm", "yêm",
-        "oam", "oem", "uôm", "ươm",
+        "oam", "oăm", "oem", "uôm", "ươm",
         "an", "ăn", "ân", "en", "ên", "in", "on", "ôn", "ơn", "un", "ưn", "iên", "yên",
         "oan", "oăn", "oen", "uân", "uên", "uôn", "uyn", "uyên", "ươn",
         "ang", "ăng", "âng", "eng", "êng", "ing", "ong", "ông", "ung", "ưng", "iêng", "yêng",
         "oang", "oăng", "oong", "uâng", "uông", "ương",
         "anh", "ênh", "inh", "oanh", "uênh", "uynh", "ynh",
-        "ap", "ăp", "âp", "ep", "êp", "ip", "op", "ôp", "ơp", "up", "iêp", "oap", "uôp", "uyp", "ươp",
+        "ap", "ăp", "âp", "ep", "êp", "ip", "op", "ôp", "ơp", "up", "iêp", "oap", "oăp", "uôp", "uyp", "ươp",
         "at", "ăt", "ât", "et", "êt", "it", "ot", "ôt", "ơt", "ut", "ưt", "yt", "iêt", "yêt",
         "oat", "oăt", "oet", "uât", "uêt", "uôt", "uyt", "uyêt", "ươt",
     }
@@ -99,33 +99,38 @@ _VI_ONSET_RE = re.compile(
 )
 _CHAR_REPEAT_RE = re.compile(r"(.)\1\1")
 
-# Các âm tiết phiên âm tiếng Anh phổ biến trong dữ liệu ViCocktail cần lọc bỏ khi mật độ cao.
+# Các âm tiết phiên âm tiếng Anh thuần ngoại lai (tránh đưa âm tiết tiếng Việt thông dụng như du/tu/bi/di/si/tôn/sen/rét/nét/in/mi/á).
 _STRONG_TRANSLIT_SYLLABLES: frozenset[str] = frozenset(
     {
         "sừn", "từn", "đừn", "mừn", "cừn", "dừn", "gừn", "lừn", "nừn", "vừn", "rừn", "bừn",
         "phừn", "giừn", "ừn", "mần",
-        "đờ", "sờ", "pờ", "phờ", "rờ", "kờ", "gờ", "vờ", "hờ", "xờ", "dờ",
-        "gút", "bốt", "vét", "phét", "sét", "tét", "lét", "rét", "chét", "bét", "đét", "két", "nét", "pét",
-        "pít", "bít", "nít", "đít", "rít", "tít", "dít", "mít", "phít", "xít", "sít", "kít",
-        "pơ", "đơ", "rơ", "gơ", "phơ", "vơ",
-        "si", "di", "bi", "pi", "ki", "ri", "ti", "ni", "mi", "li", "phi", "xi",
-        "tu", "du", "bu", "pu", "ru", "nu", "mu", "lu", "vu", "phu", "diu", "siu", "niu", "iu",
-        "en", "in", "on", "ét", "ít", "ót", "út", "át", "đát", "dát", "oăn",
-        "phây", "rây", "lây", "gây", "pho", "bo", "ro", "gâu", "pô", "dô", "gô", "rô",
-        "re", "de", "be", "se", "te", "ne", "me", "le", "ve", "pe", "ke", "ge",
-        "pót", "cót", "tóp", "sóp", "chóp", "lót", "nót", "đót", "bót",
-        "săm", "phăm", "căm", "hen", "sen", "ten", "pen", "men", "ven",
-        "búc", "phôn", "côn", "đôn", "môn", "sôn", "tôn", "rôn",
-        "bai", "đai", "rai", "gu", "gồ", "kem", "phin",
+        "pờ", "kờ", "xờ", "dờ",
+        "gút", "bốt", "chét",
+        "pít", "dít", "phít", "kít",
+        "pơ", "rơ", "gơ", "phơ",
+        "pi", "pu", "siu", "iu",
+        "en", "on", "ét", "đát", "oăn",
+        "phây", "pô", "gô",
+        "pe", "ge", "pót", "sóp", "pen",
+        "búc", "phôn", "sôn", "rôn",
+        "bai", "mớt", "ken", "hế",
         "pa", "pê", "pát", "pết", "pốt", "pai", "pây", "pếch", "póc", "pao", "pốp", "pích", "pin",
-        "ờ", "í", "á", "ó", "ú", "é", "mớt", "ken", "hế",
     }
 )
 _SOFT_TRANSLIT_SYLLABLES: frozenset[str] = _STRONG_TRANSLIT_SYLLABLES | frozenset(
     {
+        "đờ", "sờ", "phờ", "rờ", "gờ", "vờ", "hờ",
         "bờ", "cờ", "tờ", "lờ", "mờ", "sơ", "che", "mô", "sô", "nô", "lô",
+        "si", "di", "bi", "ki", "ri", "ti", "ni", "mi", "li", "phi", "xi",
+        "tu", "du", "bu", "ru", "nu", "mu", "lu", "vu", "phu", "diu", "niu",
+        "re", "de", "be", "se", "te", "ne", "me", "le", "ve", "ke",
+        "bo", "ro", "dô", "rô", "pho", "lây", "gây", "rây",
+        "cót", "tóp", "lót", "bót", "bít", "rít", "tít", "mít",
+        "phét", "sét", "tét", "lét", "bét", "đét", "két", "vét", "rét", "nét",
         "com", "mon", "don", "sum", "phen", "nen", "vin", "linh", "kinh", "đinh",
         "phai", "lát", "nát", "sâu", "lớp", "mát", "đích", "son",
+        "men", "sen", "ten", "ven", "in", "át", "út",
+        "ờ", "í", "á", "ó", "ú", "é", "gu", "gồ", "tôn", "côn", "đôn", "môn", "săm", "kem", "phin", "đai",
     }
 )
 _VI_CORE_WORDS: frozenset[str] = frozenset(
@@ -154,6 +159,7 @@ _VI_CORE_WORDS: frozenset[str] = frozenset(
         "cao", "thấp", "dài", "ngắn", "rộng", "hẹp", "nặng", "nhẹ", "nóng", "lạnh", "sáng", "tối",
         "trắng", "đen", "đỏ", "xanh", "vàng", "tình", "cảm", "gia", "đình", "mẹ", "cha", "bố",
         "vợ", "chồng", "bác", "cháu", "thầy", "bộ", "phim", "quê", "nhớ", "chào", "xin",
+        "vâng", "ừ", "dạ", "ờ", "à", "nhỉ", "chứ", "nha", "hả", "cơ", "kìa",
     }
 )
 
@@ -276,8 +282,8 @@ def is_clean_vietnamese_transcript(text: str) -> bool:
         return False
 
     n = len(alpha_words)
-    # Loại bỏ lặp từ/tiếng rác (ví dụ "la la la", "di di di di di").
-    if n >= 3 and len(set(alpha_words)) == 1 and alpha_words[0] not in {"này"}:
+    # Loại bỏ lặp từ/tiếng rác (ví dụ "la la la", "di di di di di"), miễn trừ từ phổ thông trong `_VI_CORE_WORDS`.
+    if n >= 3 and len(set(alpha_words)) == 1 and alpha_words[0] not in _VI_CORE_WORDS:
         return False
     consec = 1
     for i in range(1, n):
@@ -310,13 +316,26 @@ def is_clean_vietnamese_transcript(text: str) -> bool:
     soft_ratio = soft_hits / n
     core_ratio = core_hits / n
 
-    if strong_ratio >= 0.40 and core_ratio < 0.50:
-        return False
-    if n >= 3 and strong_ratio >= 0.30 and core_ratio < 0.25 and (ortho_loans >= 1 or strong_hits >= 2):
-        return False
+    if n >= 3:
+        if strong_ratio >= 0.40 and core_ratio < 0.50:
+            return False
+        if (
+            strong_ratio >= 0.30
+            and core_ratio < 0.25
+            and (ortho_loans >= 1 or strong_hits >= 2)
+        ):
+            return False
+        if soft_ratio >= 0.65 and core_hits == 0 and hnn_hits == 0:
+            return False
+        if strong_hits >= 1 and soft_hits >= 2 and hnn_hits == 0 and core_hits <= 1:
+            return False
     if n >= 4 and strong_hits >= 2 and core_hits == 0:
         return False
-    return not (n >= 4 and soft_ratio >= 0.45 and core_ratio < 0.25 and hnn_hits == 0)
+    if n >= 4 and soft_ratio >= 0.40 and core_ratio < 0.40 and hnn_hits == 0:
+        return False
+    if n >= 4 and soft_ratio >= 0.50 and core_ratio <= 0.40 and hnn_hits == 0:
+        return False
+    return not (n >= 6 and soft_ratio >= 0.55 and core_ratio < 0.25)
 
 
 def _build_roi_path(
@@ -1218,6 +1237,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         preserved_test_rows = [
             _dict_to_manifest_row(r, normalize_transcript_field=False) for r in raw_test_rows
         ]
+        # Kiểm tra 0% rò rỉ speaker_id/clip_id với test.tsv đang giữ trên đĩa trước khi ghi mọi tệp khác.
+        validation_manifests = dict(manifests)
+        validation_manifests["test"] = preserved_test_rows
+        validate_manifests(
+            validation_manifests,
+            dataset=args.dataset,
+            hour_tiers=sorted({float(h) for h in args.hours}),
+            strict_proper_subsets=bool(summary["strict_proper_subsets"]),
+        )
         summary["splits"]["test"] = {
             "num_samples": len(preserved_test_rows),
             "num_speakers": len({r.speaker_id for r in preserved_test_rows}),

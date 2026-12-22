@@ -157,7 +157,13 @@ class TimeMasking:
 
 
 class LengthBucketBatchSampler(Sampler[list[int]]):
-    """Gom batch theo nhóm độ dài ``num_frames`` để giảm padding trong khi vẫn xáo trộn."""
+    """Gom batch theo nhóm độ dài ``num_frames`` để giảm padding trong khi vẫn xáo trộn.
+
+    Hợp đồng sử dụng: tương tự ``torch.utils.data.DistributedSampler``, vòng lặp huấn
+    luyện cần gọi ``batch_sampler.set_epoch(epoch)`` ở đầu mỗi epoch để xáo trộn lại
+    thứ tự mẫu và batch theo hạt giống xác định ``seed + epoch`` (nếu không gọi, các
+    epoch sẽ lặp lại thứ tự của ``epoch = 0``).
+    """
 
     def __init__(
         self,

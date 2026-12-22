@@ -628,6 +628,31 @@ class TestT1InspectAndManifest(unittest.TestCase):
         self.assertTrue(build_manifest.is_clean_vietnamese_transcript("Hôm nay ngày 20 tháng 11"))
         self.assertTrue(build_manifest.is_clean_vietnamese_transcript("chào"))
 
+        for valid_phrase in (
+            "du lịch",
+            "tôn trọng",
+            "hoa sen",
+            "trời rét",
+            "nét mặt",
+            "bi quan",
+            "di sản",
+            "tu luyện",
+            "tu hành",
+            "in ấn",
+            "si mê",
+            "á",
+            "mi",
+            "sâu hoắm",
+            "không không không",
+            "đúng đúng đúng",
+            "vâng vâng vâng",
+            "ừ ừ ừ",
+        ):
+            self.assertTrue(
+                build_manifest.is_clean_vietnamese_transcript(valid_phrase),
+                msg=valid_phrase,
+            )
+
         for bad in (
             "",
             "   ",
@@ -639,6 +664,8 @@ class TestT1InspectAndManifest(unittest.TestCase):
             "gút ta đờ sơ sét su kem phin",
             "quét an ki in sao",
             "vai son bia đi vét mần re da bốt từn cao vai son",
+            "la la la",
+            "di di di di di",
         ):
             self.assertFalse(build_manifest.is_clean_vietnamese_transcript(bad), msg=bad)
 
@@ -898,6 +925,70 @@ class TestT1InspectAndManifest(unittest.TestCase):
             self.assertEqual(updated["inspect_summary"]["scope"], "pre_filter_raw_inspect")
             self.assertEqual(updated["cleaned_summary"]["splits_included"], ["train_30h", "val", "test"])
             self.assertEqual(updated["cleaned_summary"]["num_samples"], 32 + 1 + 1)
+
+    def test_preserve_test_tsv_fails_fast_on_speaker_leakage_with_disk_test(self):
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo_root = tmp / "repo"
+            raw_root = tmp / "raw" / "vicocktail"
+            out_dir = repo_root / "data" / "manifests"
+            out_dir.mkdir(parents=True)
+
+            # test.tsv trên đĩa có speaker_id='s1' trùng với train mới sinh (trong khi shard raw test dùng 'testSpk').
+            test_tsv = out_dir / "test.tsv"
+            original_test = (
+                "id\tvideo_path\troi_path\tnum_frames\tduration_sec\tspeaker_id\ttranscript\tsplit\n"
+                's1_99999_000000_1_-1.00\tdata/raw/vicocktail/data/avvn-test-000000.tar::0000000000.video\tdata/processed/roi/vicocktail/test/s1/s1_99999_000000_1_-1.00.npy\t50\t2.0000\ts1\txin chào việt nam\ttest\n'
+            )
+            test_tsv.write_text(original_test, encoding="utf-8")
+            sentinel_train = out_dir / "train_0.005h.tsv"
+            sentinel_train.write_text("sentinel\n", encoding="utf-8")
+
+            train_samples = [
+                {
+                    "sample_id": f"s{(i % 3) + 1}_{100 + i:05d}_000000_1_-1.00",
+                    "length": "75",
+                    "label": "xin chào việt nam",
+                    "video": b"v",
+                }
+                for i in range(40)
+            ]
+            _write_vicocktail_tar(raw_root / "data" / "avvn-train-000000.tar", train_samples)
+            _write_vicocktail_tar(
+                raw_root / "data" / "avvn-test-000000.tar",
+                [
+                    {
+                        "sample_id": "testSpk_00001_000000_1_-1.00",
+                        "length": "50",
+                        "label": "xin chào việt nam",
+                        "video": b"v",
+                    }
+                ],
+            )
+
+            with self.assertRaisesRegex(AssertionError, "Speaker leakage"):
+                build_manifest.main(
+                    [
+                        "--dataset",
+                        "vicocktail",
+                        "--raw-dir",
+                        str(raw_root),
+                        "--out-dir",
+                        str(out_dir),
+                        "--repo-root",
+                        str(repo_root),
+                        "--hours",
+                        "0.005",
+                        "0.01",
+                        "--val-hours",
+                        "0.005",
+                        "--overfit-size",
+                        "4",
+                        "--preserve-test-tsv",
+                    ]
+                )
+            self.assertEqual(test_tsv.read_text(encoding="utf-8"), original_test)
+            self.assertEqual(sentinel_train.read_text(encoding="utf-8"), "sentinel\n")
 
 
 if __name__ == "__main__":
