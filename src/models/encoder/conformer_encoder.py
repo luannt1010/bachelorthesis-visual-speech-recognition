@@ -8,8 +8,7 @@ và BatchNorm chỉ tính thống kê trên frame hợp lệ (``MaskedBatchNorm1
 """
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
 
 
 class MaskedBatchNorm1d(nn.BatchNorm1d):
@@ -269,24 +268,3 @@ class ConformerEncoder(nn.Module):
         for block in self.blocks:
             x = block(x, enc_mask)
         return x, enc_mask
-
-# import torch
-
-# # Giả lập đầu ra của frontend.
-# feats = torch.tensor([
-#     [[0.2, 0.8], [0.3, 0.7], [0.6, 0.4]],  # Clip 0: 3 bước thật
-#     [[0.9, 0.1], [0.0, 0.0], [0.0, 0.0]],  # Clip 1: 1 bước thật + 2 bước đệm
-# ])
-# print(feats.size())
-# out_lens = torch.tensor([3, 1])
-
-# T = feats.size(1)        # 3 vị trí trên trục thời gian
-# print(T)
-# steps = torch.arange(T)  # tensor([0, 1, 2])
-# print(steps)
-
-# print(steps[None, :])
-# print(out_lens[:, None])
-
-# enc_mask = steps[None, :] < out_lens[:, None]
-# print(enc_mask)

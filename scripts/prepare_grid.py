@@ -79,7 +79,7 @@ def download(url: str, target: Path) -> Path:
                 print(f"[grid] {target.name}: {done / 2**20:.0f}{size} MB", flush=True)
                 next_report += 100 << 20
     if total and partial.stat().st_size != total:
-        raise IOError(f"{url}: got {partial.stat().st_size} bytes, expected {total}")
+        raise OSError(f"{url}: got {partial.stat().st_size} bytes, expected {total}")
     partial.replace(target)
     return target
 
@@ -167,30 +167,38 @@ def build_manifests(raw_dir: Path, out_dir: Path, speakers, ratios, seed: int, o
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, rows in manifests.items():
         write_manifest_tsv(out_dir / f"{name}.tsv", rows)
-    tokenizer = CharTokenizer.build_from_manifest(out_dir / "train.tsv", split="train")
-    tokenizer.save(out_dir / "vocab.json")
-
-    summary = {
-        "dataset": "grid",
-        "protocol": "seen_speakers",
-        "speakers": sorted(wanted),
-        "ratios": {"train": ratios[0], "val": ratios[1], "test": ratios[2]},
-        "seed": seed,
-        "errors": dict(errors),
-        "splits": {
-            name: {
-                "clips": len(rows),
-                "hours": round(sum(r.duration_sec for r in rows) / 3600, 4),
-                "speakers": sorted({r.speaker_id for r in rows}),
-            }
-            for name, rows in manifests.items()
-        },
-        "vocab_size": len(tokenizer),
-    }
-    (out_dir / "manifest_summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    # Chuẩn hóa nhãn giống configs/data/grid_seen4.yaml (lowercase: true).
+    tokenizer = CharTokenizer.build_from_manifest(
+        out_dir / "train.tsv", split="train", lowercase=True, collapse_whitespace=True
     )
-    return summary
+    tokenizer.save(out_dir / "vocab.json")
+    return write_summary(
+        out_dir,
+        list(manifests),
+        {
+            "dataset": "grid",
+            "protocol": "seen_speakers",
+            "speakers": sorted(wanted),
+            "ratios": {"train": ratios[0], "val": ratios[1], "test": ratios[2]},
+            "seed": seed,
+            "errors": dict(errors),
+            "vocab_size": len(tokenizer),
+        },
+    )
+
+
+def write_summary(out_dir: Path, split_names, meta: dict) -> dict:
+    """Ghi ``manifest_summary.json`` theo schema chung của repo.
+
+    ``splits``/``files`` do ``update_manifest_summary_file`` (``compute_manifest_split_stats``)
+    tính từ các TSV vừa ghi, nên ``validate_manifest_consistency(check_summary=True)`` đọc được.
+    """
+    from src.data.sources import update_manifest_summary_file
+
+    summary_path = out_dir / "manifest_summary.json"
+    summary_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    update_manifest_summary_file(out_dir, [out_dir / f"{name}.tsv" for name in split_names])
+    return json.loads(summary_path.read_text(encoding="utf-8"))
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -243,6 +251,7 @@ def main(argv=None) -> dict:
         code = extract_roi([
             "--manifests", *map(str, manifests),
             "--config", "configs/data/grid_seen4.yaml",
+            "--raw-root", str(raw_dir),
             "--mode", "face_crop", "--detector", args.detector,
             "--skip-existing", "--update-manifest-frames",
             "--stats-out", str(out_dir / "preprocess_stats.json"),

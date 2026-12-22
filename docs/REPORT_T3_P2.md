@@ -23,10 +23,10 @@ Số dòng của **code cũ** lấy theo commit `a110c3a` (main trước khi s�
 
 Thêm hai script hỗ trợ:
 
-- `scripts/decode.py`: decode lại checkpoint của một run bằng greedy hoặc beam (± CTC) mà không cần train lại.
+- `scripts/decode.py`: decode lại checkpoint của một run bằng greedy, beam (± CTC) hoặc CTC greedy mà không cần train lại. Script báo lỗi nếu chọn nhánh chưa được train: CTC khi `ctc_weight = 0`, hoặc decoder attention khi checkpoint là CTC-only.
 - `scripts/prepare_grid.py` và `scripts/check_ssl_ckpt.py`: chuẩn bị GRID 4 speaker và kiểm tra checkpoint AV-HuBERT.
 
-Kiểm thử: sau khi ghép lên `origin/main` (đã có PR #12 hybrid CTC/Attention của TV2), **169 test pass** (skip 3).
+Kiểm thử: sau khi ghép lên `origin/main` (đã có PR #12 hybrid CTC/Attention của TV2), **179 test pass** (skip 3).
 
 ---
 
@@ -179,7 +179,9 @@ out = ... self.batch_norm(self.depthwise_conv(padding)) ...
   - Luôn tính bằng float32 (an toàn dưới AMP) và đặt padding về 0 sau khi chuẩn hóa.
   - Giữ nguyên tên tham số/buffer, nên checkpoint cũ vẫn load được.
 - **(c)** Thêm tham số `conv_kernel_size` (mặc định 15, phải là số lẻ, `padding = k // 2`), truyền từ config qua `ConformerEncoder → ConformerBlock → ConvModule`.
-- Thêm config [configs/p0_conformer.yaml](../configs/p0_conformer.yaml): CNN + Conformer 4 layer, `conv_kernel_size: 31`, decoder mới, train trên `train_30h`.
+- Thêm config [configs/p0_conformer.yaml](../configs/p0_conformer.yaml) (Conformer 4 layer, `conv_kernel_size: 31`, decoder mới) và baseline đối chứng [configs/p2_gru_location.yaml](../configs/p2_gru_location.yaml). Các phép so sánh chỉ đổi một yếu tố:
+  - `p2_gru` so với `p2_gru_location`: chỉ khác decoder.
+  - `p2_gru_location` so với `p0_conformer`: chỉ khác encoder.
 
 ### 3.3. Kết quả
 
@@ -258,9 +260,11 @@ model = {"gru": "B0-G", "lstm": "B0-L"}[cell]
   - CNN (`conv3d_2d`/`resnet18_3d_2d`) + `bigru` → **B0**
   - CNN + `conformer` → **P0**
   - Thêm hậu tố `-G`/`-L` theo `decoder.cell_type`.
+  - `+R18` khi CNN 2D là ResNet-18, để tách `p2_*.yaml` khỏi `b0_*.yaml`.
   - `+CTC` khi `0 < train.ctc_weight < 1`, `+CTC-only` khi `ctc_weight = 1`, `+P2` khi dùng ROI của P2.
   - Cấu hình lạ thì báo lỗi, không đoán.
 - Thêm các cột `decode` (`greedy`, `ctc_greedy`, `beam5`, `beam5+ctc0.3`), `frontend`, `encoder`, `decoder`, `ctc_weight`. `decode` cũng là khóa gộp, nên greedy và beam của cùng một model nằm ở hai dòng riêng.
+- Ghi rõ `pretraining_data` của P1 và ba cột `pretraining_modality`, `finetuning_input_modality`, `inference_input_modality`.
 - `scripts/run_multiseed.py` thêm model `p0` và `p1` (config mặc định `configs/p0_conformer.yaml`, `configs/p1_vit_conformer.yaml`) và kiểm tra config khớp với tên model.
 
 ### 5.3. Kết quả
@@ -278,6 +282,6 @@ Chạy trên 3 run decode ở mục 2.3: ba dòng `B0-G` tách theo cột Decode
   - Phần CTC của beam search mới được kiểm chứng bằng unit test (so với brute-force). PR #12 đã merge, nhưng vẫn cần train một checkpoint với `ctc_weight > 0` rồi decode bằng `--ctc-weight 0.3` để đo trên dữ liệu thật.
   - Beam làm tăng Deletions (113 → 1 601) và chậm hơn greedy khoảng 10 lần (~1 s/clip).
   - `overfit_16` chưa đạt WER ≤ 5%, cần train thêm epoch.
-  - Checkpoint cũ có kích thước tham số khác decoder mặc định mới. `scripts/decode.py` tự nhận ra kiến trúc cũ. Nếu train tiếp từ checkpoint cũ thì đặt `attention_type: additive` và `concat_context: false`.
-  - Kernel mặc định của Conformer giờ là 15. `configs/p1_vit_conformer.yaml` không đặt giá trị này; nếu muốn giữ hành vi cũ thì thêm `conv_kernel_size: 5`.
-  - Còn phải train dài: P0 so với B0 trên 30h+, B1 trên 5h/10h/30h+, mỗi cấu hình ≥ 2 seed, rồi xuất bảng tổng hợp.
+  - Decoder mặc định mới có kích thước tham số khác checkpoint cũ. Vì vậy `b0_*.yaml`, `p2_gru.yaml`, `p2_lstm.yaml` và `p1_vit_conformer.yaml` được ghim về decoder cũ (`attention_type: additive`, `concat_context: false`, `max_len_ratio: null`). `scripts/decode.py` tự nhận ra kiến trúc từ checkpoint.
+  - Kernel mặc định của Conformer giờ là 15. `configs/p1_vit_conformer.yaml` được ghim `conv_kernel_size: 5` như trước.
+  - Còn phải train dài: P0 so với `p2_gru_location` trên 30h+, B1 trên 5h/10h/30h+, mỗi cấu hình ≥ 2 seed, rồi xuất bảng tổng hợp.

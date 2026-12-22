@@ -6,7 +6,6 @@ from torch import nn
 
 from src.models.decoder.rnn_decoder import RNNDecoder
 
-
 PAD_ID = 5
 BOS_ID = 1
 EOS_ID = 2
@@ -92,7 +91,7 @@ class TestRNNDecoder(unittest.TestCase):
                 model = make_decoder(cell_type)
                 seen_tokens = []
 
-                def record_tokens(_module, inputs):
+                def record_tokens(_module, inputs, seen_tokens=seen_tokens):
                     seen_tokens.append(inputs[0])
 
                 with model.embedding.register_forward_pre_hook(record_tokens):
@@ -107,9 +106,9 @@ class TestRNNDecoder(unittest.TestCase):
                 received_states = []
                 returned_states = []
 
-                def record_states(_module, inputs, output):
-                    received_states.append(inputs[1])
-                    returned_states.append(output[1])
+                def record_states(_module, inputs, output, received=received_states, returned=returned_states):
+                    received.append(inputs[1])
+                    returned.append(output[1])
 
                 with model.decoder.register_forward_hook(record_states):
                     model(self.enc_out, self.enc_mask, self.tgt_in)
@@ -181,9 +180,8 @@ class TestRNNDecoder(unittest.TestCase):
     def test_greedy_rejects_a_nonpositive_max_len(self):
         model = make_decoder("gru")
         for max_len in (0, -1):
-            with self.subTest(max_len=max_len):
-                with self.assertRaises(ValueError):
-                    model.greedy_decode(self.enc_out, self.enc_mask, max_len)
+            with self.subTest(max_len=max_len), self.assertRaises(ValueError):
+                model.greedy_decode(self.enc_out, self.enc_mask, max_len)
 
 
 class TestRNNDecoderP2Fixes(unittest.TestCase):

@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
-
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ("b0_gru", "b0_lstm", "p0", "p1", "b1")
 DEFAULT_MODELS = ("b0_gru", "b0_lstm", "b1")
@@ -182,7 +181,7 @@ def main():
     if len(set(manifests.values())) != len(manifests):
         raise ValueError("Use distinct manifests for train, val and test")
     subset = Path(args.train_manifest).stem
-    subset = subset[6:] if subset.startswith("train_") else subset
+    subset = subset.removeprefix("train_")
     runs_dir = _repo_path(args.runs_dir or f"runs/benchmark_{subset}")
     configs = {model: getattr(args, f"{model}_config") for model in args.models}
     jobs = build_jobs(configs, args.seeds, runs_dir, manifests, args.b0_python, args.b1_python)

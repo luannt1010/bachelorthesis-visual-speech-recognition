@@ -1,31 +1,39 @@
-# Cấu hình P0: Conv3D + CNN 2D -> ConformerEncoder -> Location-Aware Attention + GRU (2x256)
-# So sánh công bằng với B0: frontend, decoder, data và train giữ giống configs/b0_gru.yaml,
-# chỉ thay encoder BiGRU bằng Conformer. Khi b0_gru.yaml đổi frontend/train thì đổi theo ở đây.
+# Cấu hình P0: Conv3D + ResNet-18 2D (GroupNorm) -> ConformerEncoder -> Location-Aware Attention + GRU (2x256) + Hybrid CTC
+# Baseline đối chứng là p2_gru_location.yaml: hai file chỉ khác mục model.encoder (và tên run).
+# Đổi data/frontend/decoder/train ở một file thì đổi ở cả hai. Train 30h: truyền --train-manifest cho cả hai run.
 experiment:
   name: p0_conformer
   seed: 42
   deterministic: true
   init_source: scratch
-  trained_data: vicocktail_30h
+  trained_data: vicocktail_1h
   runs_dir: runs
 
 data:
-  train_manifest: data/manifests/train_30h.tsv
+  train_manifest: data/manifests/train_1h.tsv
   val_manifest: data/manifests/val.tsv
   test_manifest: data/manifests/test.tsv
   vocab_path: data/manifests/vocab.json
-  num_workers: 0
+  num_workers: 4
+  pin_memory: true
+  crop_size: 88
+  hflip_prob: 0.5
+  mean: 0.421
+  std: 0.165
 
 model:
+  use_ctc: true
   frontend:
     type: conv3d_2d
     in_channels: 1
     stem_channels: 64
-    stage_channels: [64, 128, 256]
+    stage_channels: [64, 128, 256, 512]
+    blocks_per_stage: [2, 2, 2, 2]
     out_dim: 256
     temporal_kernel: 5
     temporal_stride: 1
     dropout: 0.0
+    norm_type: group
   encoder:
     type: conformer
     d_model: 256
@@ -40,7 +48,7 @@ model:
     embed_dim: 128
     num_layers: 2
     decoder_dropout: 0.2
-    attention_type: location    # location | additive (additive: B0 cũ)
+    attention_type: location    # location | additive
     location_kernel: 31
     location_channels: 10
     concat_context: true        # fc nhận [output, context]
@@ -57,3 +65,10 @@ train:
   use_amp: true
   max_decode_len: 320
   device: auto
+  ctc_weight: 0.3
+  label_smoothing: 0.1
+  warmup_epochs: 2
+  min_lr: 0.000001
+  scheduler_type: cosine
+  early_stopping_patience: 8
+  select_best_by: val_cer

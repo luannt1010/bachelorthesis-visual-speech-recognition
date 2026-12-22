@@ -32,7 +32,6 @@ from src.utils.io import read_json, write_json, write_jsonl
 from src.utils.profiler import profile_phase
 from src.utils.seed import seed_everything
 
-
 ROOT = Path(__file__).resolve().parents[1]
 ROI_ROOT = Path("data/processed/roi")
 
@@ -116,15 +115,17 @@ def cache_video_name(roi_path):
         if parts[: len(ROI_ROOT.parts)] == ROI_ROOT.parts:
             path = Path(*parts[len(ROI_ROOT.parts):])
         return path.with_suffix(".avi").as_posix()
-    digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha1(str((ROOT / path).resolve()).encode("utf-8")).hexdigest()[:16]
     return f"_external/{digest}.avi"
 
 
 def cached_roi_video(roi_path, video_path):
-    """Ghi ``.avi`` nếu chưa có hoặc cũ hơn ROI, rồi trả về số frame."""
+    """Ghi ``.avi`` nếu chưa có, rỗng hoặc cũ hơn ROI, rồi trả về số frame."""
     roi_path, video_path = Path(roi_path), Path(video_path)
-    if video_path.is_file() and video_path.stat().st_mtime_ns >= roi_path.stat().st_mtime_ns:
-        return _roi_frame_count(roi_path)
+    if video_path.is_file():
+        cached = video_path.stat()
+        if cached.st_size > 0 and cached.st_mtime_ns >= roi_path.stat().st_mtime_ns:
+            return _roi_frame_count(roi_path)
     # Ghi vào file tạm rồi đổi tên: lần chạy bị ngắt không để lại .avi dở dang.
     temp_path = video_path.with_name(f".{video_path.stem}.{os.getpid()}.tmp.avi")
     try:
@@ -335,9 +336,8 @@ def _train_worker(config_path, stats_path, device):
         patch.object(torch.cuda, "reset_peak_memory_stats", record_and_reset_peak)
         if device.type == "cuda" else nullcontext()
     )
-    with profile_phase(device) as stats:
-        with track_peak:
-            train(cfg)
+    with profile_phase(device) as stats, track_peak:
+        train(cfg)
     if stats["peak_vram_mb"] is not None:
         stats["peak_vram_mb"] = max(stats["peak_vram_mb"], peak_before_reset / 1024**2)
     write_json(stats_path, stats)

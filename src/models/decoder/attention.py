@@ -12,8 +12,8 @@ padding bằng 0 và tổng trọng số mỗi hàng bằng 1.
 """
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 class AdditiveAttention(nn.Module):

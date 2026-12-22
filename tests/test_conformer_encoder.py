@@ -5,15 +5,15 @@ from unittest.mock import patch
 import torch
 from torch.nn import functional as F
 
+from src.models.decoder.rnn_decoder import RNNDecoder
 from src.models.encoder.conformer_encoder import (
+    FFN,
+    MHA,
     ConformerBlock,
     ConformerEncoder,
     ConvModule,
-    FFN,
-    MHA,
     MaskedBatchNorm1d,
 )
-from src.models.decoder.rnn_decoder import RNNDecoder
 
 
 class TestConformerComponents(unittest.TestCase):

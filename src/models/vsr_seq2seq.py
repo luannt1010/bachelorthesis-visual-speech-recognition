@@ -195,7 +195,9 @@ class VSRSeq2Seq(nn.Module):
             ctc_head = getattr(self, "ctc_head", None)
             if ctc_head is None:
                 raise ValueError("ctc_weight > 0 requires a model with ctc_head")
-            ctc_log_probs = torch.log_softmax(ctc_head(enc_out).float(), dim=-1)
+            ctc_log_probs = torch.log_softmax(
+                ctc_head(self.ctc_dropout(enc_out)).float(), dim=-1
+            )
         return _beam_search(
             self.decoder,
             enc_out,

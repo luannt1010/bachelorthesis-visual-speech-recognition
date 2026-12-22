@@ -117,7 +117,7 @@ def download(name: str, target_dir: Path) -> Path:
             if done % (200 << 20) < (1 << 20):
                 print(f"  {done / 2**20:.0f}/{total / 2**20:.0f} MB", flush=True)
     if total and partial.stat().st_size != total:
-        raise IOError(f"{url}: got {partial.stat().st_size} bytes, expected {total}")
+        raise OSError(f"{url}: got {partial.stat().st_size} bytes, expected {total}")
     partial.replace(target)
     return target
 

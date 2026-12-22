@@ -4,10 +4,12 @@ Tên model suy ra từ config đã lưu trong run dir:
 - frontend CNN (``conv3d_2d``/``resnet18_3d_2d``) + encoder ``bigru``     -> ``B0``
 - frontend CNN + encoder ``conformer``                                   -> ``P0``
 - frontend ``video_vit``                                                 -> ``P1``
-rồi thêm ``-G``/``-L`` theo ``decoder.cell_type``, ``+CTC`` khi
+rồi thêm ``-G``/``-L`` theo ``decoder.cell_type``, ``+R18`` khi CNN 2D là ResNet-18
+(``blocks_per_stage: [2, 2, 2, 2]``, khác CNN 3 stage của ``b0_*.yaml``), ``+CTC`` khi
 ``0 < train.ctc_weight < 1``, ``+CTC-only`` khi ``ctc_weight = 1`` và ``+P2`` khi
 dùng ROI của preprocess P2. Config không có ``ctc_weight`` (run trước khi có CTC)
 được coi là ``0``. B1 lấy từ config fine-tune/infer của AV-HuBERT.
+Ba cột ``*_modality`` ghi dữ liệu vào lúc pretrain, fine-tune/train và suy luận.
 Cột ``decode`` tách kết quả greedy và beam search (``scripts/decode.py``) của cùng model.
 """
 
@@ -27,15 +29,17 @@ import yaml
 from src.utils.io import read_json, read_jsonl
 
 ROOT = Path(__file__).resolve().parents[1]
+MODALITY_FIELDS = ("pretraining_modality", "finetuning_input_modality", "inference_input_modality")
 FIELDS = (
     "model", "experiment", "decode", "seed", "split", "train_manifest", "train_hours", "eval_manifest",
-    "eval_set", "n_clips", "init_source", "pretraining_data", "frontend", "encoder", "decoder",
+    "eval_set", "n_clips", "init_source", "pretraining_data", *MODALITY_FIELDS,
+    "frontend", "encoder", "decoder",
     "ctc_weight", "wer", "cer", "s", "d", "i",
     "peak_vram_mb", "train_sec", "preprocess_sec", "infer_sec", "infer_ms_mean", "params", "run_dir",
 )
 GROUP_FIELDS = (
     "model", "experiment", "decode", "split", "train_manifest", "eval_manifest", "eval_set",
-    "init_source", "pretraining_data",
+    "init_source", "pretraining_data", *MODALITY_FIELDS,
 )
 CNN_FRONTENDS = ("conv3d_2d", "resnet18_3d_2d")
 _P2_NAME = re.compile(r"(^|[^a-z0-9])(roi_p2|p2)([^a-z0-9]|$)")
@@ -107,9 +111,12 @@ def _uses_p2(cfg):
     if "p2" in (str(data.get("preprocess", "")).lower(), str(experiment.get("preprocess", "")).lower()):
         return True
     for key, value in data.items():
-        if isinstance(value, str) and (key.endswith("_manifest") or key.endswith("_dir") or key.endswith("_root")):
-            if _P2_NAME.search(Path(value).stem.lower()) or "roi_p2" in value.replace("\\", "/").lower():
-                return True
+        if (
+            isinstance(value, str)
+            and key.endswith(("_manifest", "_dir", "_root"))
+            and (_P2_NAME.search(Path(value).stem.lower()) or "roi_p2" in value.replace("\\", "/").lower())
+        ):
+            return True
     return False
 
 
@@ -130,6 +137,8 @@ def model_parts(cfg):
     else:
         raise ValueError(f"Unknown model: frontend={frontend!r}, encoder={encoder!r}")
     name = f"{base}-{cell[0].upper()}"
+    if frontend in CNN_FRONTENDS and list((model.get("frontend") or {}).get("blocks_per_stage") or ()) == [2, 2, 2, 2]:
+        name += "+R18"
     ctc_weight = _ctc_weight(cfg)
     if ctc_weight >= 1.0:
         name += "+CTC-only"
@@ -150,12 +159,25 @@ def _decode_label(cfg, ctc_weight):
     return f"{label}+ctc{joint:g}" if joint > 0 else label
 
 
+def _pretraining(cfg):
+    """(pretraining_data, pretraining_modality) của run B0/P0/P1.
+
+    ``experiment.pretraining_data`` được ưu tiên; không có thì ghi tên hoặc đường dẫn
+    checkpoint ViT, vì config không cho biết checkpoint đó học trên dữ liệu nào.
+    """
+    frontend = (cfg.get("model") or {}).get("frontend") or {}
+    source = frontend.get("pretrained_path") or frontend.get("pretrained_name")
+    data = cfg["experiment"].get("pretraining_data") or source or ""
+    return str(data), "image" if source else "none"
+
+
 def _run_metadata(cfg, split):
     if "experiment" in cfg:
         experiment = cfg["experiment"]
         data = cfg["data"]
         model, frontend, encoder, cell = model_parts(cfg)
         ctc_weight = _ctc_weight(cfg)
+        pretraining_data, pretraining_modality = _pretraining(cfg)
         return {
             "model": model,
             "experiment": experiment["name"],
@@ -164,14 +186,22 @@ def _run_metadata(cfg, split):
             "train_manifest": data["train_manifest"],
             "eval_manifest": data.get(f"{split}_manifest", ""),
             "init_source": experiment["init_source"],
-            "pretraining_data": "",
+            "pretraining_data": pretraining_data,
+            "pretraining_modality": pretraining_modality,
+            "finetuning_input_modality": "visual_only",
+            "inference_input_modality": "visual_only",
             "frontend": frontend,
             "encoder": encoder,
             "decoder": cell,
             "ctc_weight": ctc_weight,
         }
     b1_decode = f"beam{(cfg.get('generation') or {}).get('beam', 5)}"
-    b1_parts = {"frontend": "av_hubert", "encoder": "av_hubert", "decoder": "transformer", "ctc_weight": None}
+    b1_parts = {
+        "frontend": "av_hubert", "encoder": "av_hubert", "decoder": "transformer", "ctc_weight": None,
+        "pretraining_modality": "audio_visual",
+        "finetuning_input_modality": "visual_only",
+        "inference_input_modality": "visual_only",
+    }
     if "encoder_checkpoint" in cfg:
         return {
             "model": "B1",
@@ -284,6 +314,7 @@ def write_reports(rows, summary, out_dir, split):
 
     columns = (
         "Model", "Experiment", "Decode", "Train manifest", "Train hours", "Init source", "Pretraining data",
+        "Pretraining modality", "Fine-tuning input", "Inference input",
         "Seeds", "Eval set", "Clips", "WER", "CER", "Avg S/D/I", "Peak VRAM (MiB)", "Train (s)", "Infer (ms/clip)",
     )
     with md_path.open("w", encoding="utf-8", newline="\n") as file:
@@ -297,6 +328,7 @@ def write_reports(rows, summary, out_dir, split):
             cells = (
                 row["model"], row["experiment"], row["decode"], Path(row["train_manifest"]).name or "—",
                 fmt(row["train_hours"]), row["init_source"], row["pretraining_data"] or "—",
+                *(row[field] for field in MODALITY_FIELDS),
                 ", ".join(map(str, row["seeds"])) or "—", row["eval_set"][:12], row["n_clips"],
                 metric(row, "wer"), metric(row, "cer"),
                 "/".join(fmt(row[f"{key}_avg"], 1) for key in ("s", "d", "i")),

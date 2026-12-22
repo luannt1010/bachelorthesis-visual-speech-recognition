@@ -1,5 +1,6 @@
 import csv
 import io
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ from scripts import decode
 from src.data.tokenizer import CharTokenizer
 from src.models.vsr_seq2seq import build_vsr_seq2seq
 from src.train.config_io import load_yaml, save_yaml
+from src.train.trainer import TrainConfig
 from src.utils.io import read_json, read_jsonl, write_json
 
 FIELDS = ("id", "video_path", "roi_path", "num_frames", "duration_sec", "speaker_id", "transcript", "split")
@@ -51,7 +53,7 @@ class TestDecodeScript(unittest.TestCase):
         stdout.start()
         self.addCleanup(stdout.stop)
 
-    def make_run(self, model_cfg, name="run"):
+    def make_run(self, model_cfg, name="run", ctc_weight=None):
         run_dir = self.root / name
         run_dir.mkdir()
         cfg = {
@@ -61,6 +63,8 @@ class TestDecodeScript(unittest.TestCase):
             "model": model_cfg,
             "train": {"max_decode_len": 12, "use_amp": False},
         }
+        if ctc_weight is not None:
+            cfg["train"]["ctc_weight"] = ctc_weight
         save_yaml(run_dir / "config.yaml", cfg)
         torch.manual_seed(0)
         model = build_vsr_seq2seq(model_cfg, vocab_size=len(self.tokenizer), pad_id=self.tokenizer.pad_id,
@@ -134,10 +138,47 @@ class TestDecodeScript(unittest.TestCase):
         self.assertFalse(decode.trained_with_ctc({"train": {"ctc_weight": 0.3}}, state))
         state["ctc_head.weight"] = torch.zeros(2, 2)
         self.assertTrue(decode.trained_with_ctc({"train": {"ctc_weight": 0.3}}, state))
-        self.assertTrue(decode.trained_with_ctc({"train": {}}, state))
+        # Thiếu ctc_weight = 0.0 như TrainConfig: head có trong checkpoint nhưng chưa được train.
+        self.assertFalse(decode.trained_with_ctc({"train": {}}, state))
+        self.assertEqual(decode.train_ctc_weight({"train": {}}), TrainConfig().ctc_weight)
+
+    def test_ctc_only_checkpoint_is_decoded_by_ctc_greedy_only(self):
+        from scripts import aggregate_benchmark
+
+        run_dir = self.make_run(dict(small_model_cfg(), use_ctc=True), ctc_weight=1.0)
+        for extra in (("--method", "greedy"), ("--method", "beam"), ("--method", "beam", "--ctc-weight", "0.3")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "CTC-only"):
+                self.run_decode(run_dir, *extra)
+        self.assertFalse(list(self.root.glob("out_*")))
+
+        with patch("src.models.decoder.rnn_decoder.RNNDecoder.greedy_decode", side_effect=AssertionError):
+            out_dir = self.run_decode(run_dir, "--method", "ctc_greedy")
+        self.assertEqual(len(read_jsonl(out_dir / "predictions_test.jsonl")), 3)
+        cfg = load_yaml(out_dir / "config.yaml")
+        self.assertEqual(cfg["experiment"]["name"], "p0_tiny_ctc_greedy")
+        self.assertIsNone(cfg["decode"]["max_len_ratio"])
+        row = aggregate_benchmark.read_run(out_dir, "test")
+        self.assertEqual((row["model"], row["decode"]), ("P0-G+CTC-only", "ctc_greedy"))
+
+    def test_ctc_greedy_needs_a_trained_ctc_head(self):
+        run_dir = self.make_run(dict(small_model_cfg(), use_ctc=True))
+        with self.assertRaisesRegex(ValueError, "trained with CTC"):
+            self.run_decode(run_dir, "--method", "ctc_greedy")
+
+    def test_b1_run_dir_is_rejected_with_a_clear_message(self):
+        run_dir = self.root / "b1"
+        run_dir.mkdir()
+        save_yaml(run_dir / "config.yaml", {"encoder_checkpoint": "ssl.pt", "seed": 1})
+        with self.assertRaisesRegex(ValueError, "B1"):
+            self.run_decode(run_dir)
+
+    def test_script_runs_directly_from_another_directory(self):
+        result = subprocess.run([sys.executable, str(decode.ROOT / "scripts" / "decode.py"), "--help"],
+                                cwd=self.root, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
 
     def test_checkpoint_with_ctc_head_supports_joint_decoding(self):
-        run_dir = self.make_run(small_model_cfg())
+        run_dir = self.make_run(small_model_cfg(), ctc_weight=0.3)
         ckpt = torch.load(run_dir / "best.pt", weights_only=True)
         state = ckpt["model_state_dict"]
         if "ctc_head.weight" not in state:

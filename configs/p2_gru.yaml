@@ -44,6 +44,10 @@ model:
     embed_dim: 128
     num_layers: 2
     decoder_dropout: 0.2
+    # Ghim decoder cũ để train lại và nạp checkpoint cũ ra đúng kiến trúc này.
+    attention_type: additive
+    concat_context: false
+    max_len_ratio: null         # chỉ giới hạn bằng train.max_decode_len
 
 train:
   batch_size: 4

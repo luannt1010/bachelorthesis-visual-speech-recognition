@@ -2,8 +2,8 @@
   "tokenizer_type": "char",
   "version": 1,
   "vocab_size": 31,
-  "lowercase": false,
-  "collapse_whitespace": false,
+  "lowercase": true,
+  "collapse_whitespace": true,
   "special_tokens": {
     "pad_token": "<PAD>",
     "bos_token": "<BOS>",

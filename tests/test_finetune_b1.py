@@ -16,7 +16,6 @@ from scripts import finetune_b1
 from src.models.b1_avhubert.infer_wrapper import load_config
 from src.utils.io import read_json, read_jsonl, write_json
 
-
 CONFIG_PATH = finetune_b1.ROOT / "configs" / "b1_finetune.yaml"
 MANIFEST_FIELDS = ("id", "roi_path", "transcript", "num_frames", "split")
 
@@ -206,9 +205,10 @@ class TestFinetuneB1(unittest.TestCase):
 
     def test_training_requires_a_validation_checkpoint(self):
         cfg = self.training_config()
-        with patch.object(finetune_b1.subprocess, "run"):
-            with self.assertRaisesRegex(FileNotFoundError, "checkpoint_best.pt"):
-                finetune_b1.run_training(cfg, self.data_dir, self.data_dir / "tokenizer.model", self.run_dir)
+        with patch.object(finetune_b1.subprocess, "run"), self.assertRaisesRegex(
+            FileNotFoundError, "checkpoint_best.pt"
+        ):
+            finetune_b1.run_training(cfg, self.data_dir, self.data_dir / "tokenizer.model", self.run_dir)
         self.assertFalse((self.run_dir / "best.pt").exists())
 
     def test_worker_keeps_cuda_peak_across_fairseq_resets(self):
@@ -355,6 +355,18 @@ class TestFinetuneB1P2(unittest.TestCase):
             finetune_b1.prepare_split(manifest, "train", self.root / "run3", self.cache)
             self.assertEqual(write.call_count, 2)
 
+            # File rỗng (ổ đĩa đầy, bị ngắt) không được coi là cache hợp lệ dù mới hơn ROI.
+            video.write_bytes(b"")
+            os.utime(video, ns=(stamp + 10**9, stamp + 10**9))
+            finetune_b1.prepare_split(manifest, "train", self.root / "run4", self.cache)
+            self.assertEqual(write.call_count, 3)
+
+    def test_external_cache_name_does_not_depend_on_the_working_directory(self):
+        before = finetune_b1.cache_video_name("../outside/clip.npy")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        self.assertEqual(finetune_b1.cache_video_name("../outside/clip.npy"), before)
+
     def test_failed_write_leaves_no_cached_video(self):
         manifest = write_manifest(self.root / "train.tsv", [("00001", self.roi_path, "a", 3, "train")])
 
@@ -362,9 +374,10 @@ class TestFinetuneB1P2(unittest.TestCase):
             Path(video_path).write_bytes(b"partial")
             raise RuntimeError("disk full")
 
-        with patch.object(finetune_b1, "write_roi_video", side_effect=broken):
-            with self.assertRaises(RuntimeError):
-                finetune_b1.prepare_split(manifest, "train", self.root / "run", self.cache)
+        with patch.object(finetune_b1, "write_roi_video", side_effect=broken), self.assertRaises(
+            RuntimeError
+        ):
+            finetune_b1.prepare_split(manifest, "train", self.root / "run", self.cache)
         self.assertEqual([p for p in self.cache.rglob("*") if p.is_file()], [])
 
     def test_max_tokens_is_passed_to_fairseq_and_one_batch_limit_is_required(self):

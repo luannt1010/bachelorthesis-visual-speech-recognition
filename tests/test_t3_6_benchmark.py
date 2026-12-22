@@ -151,9 +151,11 @@ class TestBenchmark(unittest.TestCase):
     def test_run_job_clears_lock_when_child_fails(self):
         job = self.jobs[0]
         failure = subprocess.CalledProcessError(2, job["command"])
-        with patch.object(run_multiseed.subprocess, "run", side_effect=failure):
-            with self.assertRaises(subprocess.CalledProcessError):
-                run_multiseed.run_job(job)
+        with (
+            patch.object(run_multiseed.subprocess, "run", side_effect=failure),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            run_multiseed.run_job(job)
         self.assertFalse(job["config_path"].with_suffix(".lock").exists())
         self.assertFalse(job["run_dir"].exists())
 
@@ -272,6 +274,33 @@ class TestBenchmarkModelNames(unittest.TestCase):
         for cfg, expected in cases:
             with self.subTest(expected=expected, cfg=cfg["model"]):
                 self.assertEqual(aggregate_benchmark._run_metadata(cfg, "val")["model"], expected)
+
+    def test_repo_configs_get_distinct_names(self):
+        expected = {
+            "b0_gru": "B0-G", "b0_lstm": "B0-L", "p2_gru": "B0-G+R18+CTC", "p2_lstm": "B0-L+R18+CTC",
+            "p2_gru_location": "B0-G+R18+CTC", "p0_conformer": "P0-G+R18+CTC", "p1_vit_conformer": "P1-G+CTC",
+        }
+        for name, model in expected.items():
+            with self.subTest(config=name):
+                cfg = yaml.safe_load((run_multiseed.ROOT / "configs" / f"{name}.yaml").read_text(encoding="utf-8"))
+                self.assertEqual(aggregate_benchmark._run_metadata(cfg, "val")["model"], model)
+
+    def test_pretraining_and_modalities_are_explicit(self):
+        meta = aggregate_benchmark._run_metadata
+        fields = ("pretraining_data", *aggregate_benchmark.MODALITY_FIELDS)
+        scratch = meta(self.config(frontend="video_vit", encoder="conformer"), "val")
+        self.assertEqual([scratch[f] for f in fields], ["", "none", "visual_only", "visual_only"])
+
+        cfg = self.config(frontend="video_vit", encoder="conformer")
+        cfg["model"]["frontend"]["pretrained_name"] = "vit_tiny_patch16_224"
+        row = meta(cfg, "val")
+        self.assertEqual([row[f] for f in fields], ["vit_tiny_patch16_224", "image", "visual_only", "visual_only"])
+        cfg["experiment"]["pretraining_data"] = "ImageNet-21k"
+        self.assertEqual(meta(cfg, "val")["pretraining_data"], "ImageNet-21k")
+
+        b1 = meta({"encoder_checkpoint": "ssl.pt", "fairseq_recipe": "r", "seed": 1, "train_manifest": "t",
+                   "val_manifest": "v", "pretraining_data": "LRS3"}, "val")
+        self.assertEqual([b1[f] for f in fields], ["LRS3", "audio_visual", "visual_only", "visual_only"])
 
     def test_decode_column(self):
         meta = aggregate_benchmark._run_metadata

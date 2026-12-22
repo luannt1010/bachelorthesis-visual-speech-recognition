@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import sys
 import tarfile
 import unittest
@@ -9,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from scripts import prepare_grid
+from src.data.sources import validate_manifest_consistency
 
 
 def _align_text(words):
@@ -74,10 +76,20 @@ class TestPrepareGrid(unittest.TestCase):
             )
 
         for split in ("train", "val", "test"):
-            self.assertEqual(summary["splits"][split]["speakers"], ["s1", "s2"])
-        self.assertEqual(summary["splits"]["train"]["clips"], 72)
-        self.assertEqual(summary["splits"]["test"]["clips"], 4)
-        self.assertEqual(summary["splits"]["overfit_16"]["clips"], 4)
+            self.assertEqual(summary["splits"][split]["num_speakers"], 2)
+        self.assertEqual(summary["splits"]["train"]["num_samples"], 72)
+        self.assertEqual(summary["splits"]["test"]["num_samples"], 4)
+        self.assertEqual(summary["splits"]["overfit_16"]["num_samples"], 4)
+        self.assertEqual(summary["splits"]["train"]["total_frames"], 72 * 75)
+        self.assertEqual(summary["files"]["val"], "val.tsv")
+        self.assertEqual(summary["speakers"], ["s1", "s2"])
+        # Schema chung của repo: validate_manifest_consistency đọc được summary.
+        validate_manifest_consistency(
+            [out_dir / f"{name}.tsv" for name in ("train", "val", "test", "overfit_16")],
+            check_summary=True, repo_root=self.root,
+        )
+        vocab = json.loads((out_dir / "vocab.json").read_text(encoding="utf-8"))
+        self.assertTrue(vocab["lowercase"])
 
         ids = {}
         for split in ("train", "val", "test"):
@@ -102,6 +114,13 @@ class TestPrepareGrid(unittest.TestCase):
         with patch.object(sys, "stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
             prepare_grid.parse_args(["--steps", "roi"])
         self.assertTrue(prepare_grid.parse_args(["--steps", "roi", "--extract-roi"]).extract_roi)
+
+    def test_roi_step_passes_raw_dir_to_extract_roi(self):
+        calls = []
+        with patch("scripts.extract_roi.main", side_effect=lambda argv: calls.append(argv) or 0):
+            prepare_grid.main(["--steps", "roi", "--extract-roi", "--raw-dir", str(self.root / "raw")])
+        argv = calls[0]
+        self.assertEqual(Path(argv[argv.index("--raw-root") + 1]), self.root / "raw")
 
 
 if __name__ == "__main__":

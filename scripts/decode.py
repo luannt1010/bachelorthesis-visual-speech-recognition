@@ -1,4 +1,4 @@
-"""Decode lại checkpoint của một run B0/P0/P1 bằng greedy hoặc beam search (± điểm CTC).
+"""Decode lại checkpoint của một run B0/P0/P1 bằng greedy, beam search (± điểm CTC) hoặc CTC greedy.
 
 Không cần train lại để so cách decode trên cùng checkpoint, ví dụ đo Insertions
 giảm bao nhiêu khi dùng giới hạn độ dài theo video, beam search và CTC.
@@ -17,6 +17,9 @@ Ví dụ::
         --method beam --beam-size 5
     python -m scripts.decode --run-dir runs/benchmark_5h/b0_gru_seed42 --splits test \\
         --method greedy --max-len-ratio none    # tái tạo greedy cũ
+
+Checkpoint CTC-only (``train.ctc_weight = 1``) không train decoder attention nên chỉ
+dùng được ``--method ctc_greedy``.
 """
 
 import argparse
@@ -31,12 +34,15 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from src.models.vsr_seq2seq import build_vsr_seq2seq
 from src.train.config_io import load_yaml, save_yaml
 from src.utils.io import read_json, write_json, write_jsonl
 from src.utils.profiler import profile_phase
 
-ROOT = Path(__file__).resolve().parents[1]
 FROM_CONFIG = object()  # --max-len-ratio không truyền: lấy theo config của run
 
 
@@ -64,7 +70,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-dir", type=Path, required=True, help="Run dir có config.yaml và best.pt")
     parser.add_argument("--checkpoint", type=Path, help="Mặc định <run-dir>/best.pt")
     parser.add_argument("--splits", nargs="+", choices=("val", "test"), default=["test"])
-    parser.add_argument("--method", choices=("greedy", "beam"), default="beam")
+    parser.add_argument("--method", choices=("greedy", "beam", "ctc_greedy"), default="beam")
     parser.add_argument("--beam-size", type=int, default=5)
     parser.add_argument("--ctc-weight", type=float, default=0.0,
                         help="Trọng số CTC prefix trong beam search (cần checkpoint có ctc_head)")
@@ -85,7 +91,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--beam-size and --batch-size must be positive")
     if not 0.0 <= args.ctc_weight <= 1.0:
         parser.error("--ctc-weight must be in [0, 1]")
-    if args.method == "greedy" and args.ctc_weight > 0:
+    if args.method != "beam" and args.ctc_weight > 0:
         parser.error("--ctc-weight needs --method beam")
     return args
 
@@ -109,14 +115,37 @@ def architecture_overrides(state: dict[str, torch.Tensor]) -> dict[str, dict[str
     return {"decoder": decoder, "encoder": encoder}
 
 
-def trained_with_ctc(cfg: dict[str, Any], state: dict[str, torch.Tensor]) -> bool:
-    """Checkpoint có ctc_head đã được học: model có thể tạo ctc_head dù train với ctc_weight = 0.
+def train_ctc_weight(cfg: dict[str, Any]) -> float:
+    """``train.ctc_weight`` của run; thiếu thì là 0.0 như ``TrainConfig`` trong trainer."""
+    return float((cfg.get("train") or {}).get("ctc_weight") or 0.0)
 
-    Thiếu ``train.ctc_weight`` thì lấy 0.3, mặc định của trainer Hybrid CTC/Attention.
-    """
-    if "ctc_head.weight" not in state:
-        return False
-    return float(cfg.get("train", {}).get("ctc_weight", 0.3) or 0.0) > 0.0
+
+def trained_with_ctc(cfg: dict[str, Any], state: dict[str, torch.Tensor]) -> bool:
+    """Checkpoint có ctc_head đã được học: ``use_ctc: true`` tạo ctc_head dù ctc_weight = 0."""
+    return "ctc_head.weight" in state and train_ctc_weight(cfg) > 0.0
+
+
+def check_run_config(cfg: dict[str, Any], run_dir: Path) -> None:
+    """Chỉ nhận run của ``train_b0``; run B1 (fairseq) có config và checkpoint khác hẳn."""
+    if "encoder_checkpoint" in cfg or "checkpoint_path" in cfg:
+        raise ValueError(f"{run_dir} is a B1 (AV-HuBERT) run; decode it with scripts/infer_b1.py")
+    missing = [key for key in ("model", "data") if not cfg.get(key)]
+    if missing:
+        raise ValueError(f"{run_dir}/config.yaml is not a B0/P0/P1 run config: missing {missing}")
+
+
+def check_method(args: argparse.Namespace, cfg: dict[str, Any], state: dict[str, torch.Tensor]) -> None:
+    """Chặn việc decode bằng nhánh (CTC hoặc attention) chưa được train."""
+    if (args.method == "ctc_greedy" or args.ctc_weight > 0) and not trained_with_ctc(cfg, state):
+        raise ValueError(
+            "--method ctc_greedy and --ctc-weight > 0 need a checkpoint trained with CTC "
+            "(ctc_head.* and train.ctc_weight > 0)"
+        )
+    if args.method != "ctc_greedy" and train_ctc_weight(cfg) >= 1.0:
+        raise ValueError(
+            "This checkpoint is CTC-only (train.ctc_weight = 1): its attention decoder was never "
+            "trained. Use --method ctc_greedy"
+        )
 
 
 def load_tokenizer(vocab_path: str | Path):
@@ -181,6 +210,11 @@ def decode_split(model, loader, tokenizer, device, args, max_len: int, use_amp: 
         with torch.autocast(device_type=device.type, enabled=use_amp):
             if args.method == "greedy":
                 pred = model.greedy_decode(videos, video_lens, max_len=max_len)
+            elif args.method == "ctc_greedy":
+                pred = model.ctc_greedy_decode(
+                    videos, video_lens, blank_id=tokenizer.pad_id, pad_id=tokenizer.pad_id,
+                    eos_id=tokenizer.eos_id, bos_id=tokenizer.bos_id,
+                )
             else:
                 pred = model.beam_search(
                     videos, video_lens, max_len=max_len, beam_size=args.beam_size,
@@ -198,6 +232,8 @@ def decode_split(model, loader, tokenizer, device, args, max_len: int, use_amp: 
 
 
 def decode_tag(args: argparse.Namespace, ratio: float | None) -> str:
+    if args.method == "ctc_greedy":
+        return "ctc_greedy"  # độ dài do số frame quyết định, không dùng max_len
     tag = "greedy" if args.method == "greedy" else f"beam{args.beam_size}"
     if args.method == "beam" and args.ctc_weight > 0:
         tag += f"_ctc{args.ctc_weight:g}"
@@ -225,9 +261,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
     run_dir = (ROOT / args.run_dir).resolve()
     cfg = load_yaml(run_dir / "config.yaml")
+    check_run_config(cfg, run_dir)
     checkpoint = (ROOT / (args.checkpoint or run_dir / "best.pt")).resolve()
     ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
     state = ckpt["model_state_dict"]
+    check_method(args, cfg, state)
 
     tokenizer = load_tokenizer(ROOT / cfg["data"]["vocab_path"])
     vocab_meta = {"vocab_size": len(tokenizer), "pad_id": tokenizer.pad_id,
@@ -240,13 +278,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     device = torch.device(device_name)
     model.to(device).eval()
     use_amp = device.type == "cuda" and not args.no_amp and bool(cfg.get("train", {}).get("use_amp", True))
-    if args.ctc_weight > 0 and not trained_with_ctc(cfg, state):
-        raise ValueError(
-            "--ctc-weight > 0 needs a checkpoint trained with CTC (ctc_head.* and train.ctc_weight > 0)"
-        )
 
     max_len = args.max_len or int(cfg.get("train", {}).get("max_decode_len", 320))
     ratio = model.decoder.max_len_ratio
+    uses_max_len = args.method != "ctc_greedy"
     tag = decode_tag(args, ratio)
     out_dir = (ROOT / args.out_dir).resolve() if args.out_dir else run_dir.with_name(f"{run_dir.name}_{tag}")
     out_dir.mkdir(parents=True, exist_ok=False)
@@ -254,8 +289,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     decode_cfg = {
         "method": args.method, "beam_size": args.beam_size if args.method == "beam" else 1,
         "ctc_weight": args.ctc_weight, "length_penalty": args.length_penalty,
-        "ctc_pre_beam": args.ctc_pre_beam, "max_len": max_len, "max_len_ratio": ratio,
-        "max_len_margin": model.decoder.max_len_margin, "limit": args.limit,
+        "ctc_pre_beam": args.ctc_pre_beam, "max_len": max_len if uses_max_len else None,
+        "max_len_ratio": ratio if uses_max_len else None,
+        "max_len_margin": model.decoder.max_len_margin if uses_max_len else None, "limit": args.limit,
         "source_run": str(run_dir), "checkpoint": str(checkpoint),
     }
     out_cfg = copy.deepcopy(cfg)
