@@ -13,6 +13,8 @@ Do `/data/processed/` không lưu trên Git, toàn bộ tệp ROI (`grayscale ui
 | `roi_vicocktail_val_test.tar.gz` | Toàn bộ `val` (1.341 clip) và `test` (1.167 clip) | ~1.94 GiB | Đánh giá B0, B1, C1, C2 |
 | `roi_vicocktail_train_5h.tar.gz` | Toàn bộ `train_5h` (3.682 clip, đã bao gồm `overfit_16` và `train_1h`) | ~2.40 GiB | Mốc 1 (`overfit_16`, `1h`) & Mốc 2 (`5h`) |
 
+> **Lưu ý về bản lọc Gate 1:** 2 gói `.tar.gz` trên Google Drive là bản đầy đủ **trước khi lọc** (`1.341` tệp `.npy` cho `val` + `1.167` tệp `.npy` cho `test`, và `3.682` tệp `.npy` cho `train_5h`). Các tệp manifest sau lọc Gate 1 (`[0.6s, 8.0s]` và lọc transcript tiếng Việt sạch) tham chiếu `1.071` clip `val` và `2.989` clip `train_5h` sạch (cùng `720` clip `train_1h`, `16` clip `overfit_16` và giữ nguyên `1.167` clip `test.tsv`) — đây là **tập con 100%** của các gói trên Drive, nên **không cần tải lại** gói ROI `.tar.gz`.
+
 ## 2. Cách giải nén vào đúng đường dẫn `roi_path`
 
 Đặt các tệp `.tar.gz` tại **thư mục gốc repo** rồi chạy (dùng được trên cả Windows PowerShell và Linux/macOS bash):

@@ -37,9 +37,10 @@
 Vì `/data/raw/`, `/data/processed/` và `/runs/` được cấu hình trong `.gitignore`, Thành viên 1 sinh bộ manifest + ROI `.npy` cục bộ rồi đóng gói chia sẻ cho TV2 (`B0`) và TV3 (`B1`):
 
 ```powershell
-# 1. (TV1) Kiểm kê dữ liệu thô & sinh bộ manifest chuẩn (trỏ --raw-dir nếu lưu ở ổ đĩa khác)
+# 1. (TV1) Kiểm kê dữ liệu thô & sinh bộ manifest chuẩn (trỏ --raw-dir nếu lưu ở ổ đĩa khác;
+# thêm --preserve-test-tsv để tuyệt đối không ghi đè data/manifests/test.tsv đã đóng băng)
 python scripts/inspect_data.py --dataset vicocktail --raw-dir D:\LEARNING\THESIS\vsr-vn\data\raw\vicocktail --out-csv data/manifests/error_list.csv
-python scripts/build_manifest.py --dataset vicocktail --raw-dir D:\LEARNING\THESIS\vsr-vn\data\raw\vicocktail --out-dir data/manifests --hours 1 5 10 30 --seed 42
+python scripts/build_manifest.py --dataset vicocktail --raw-dir D:\LEARNING\THESIS\vsr-vn\data\raw\vicocktail --out-dir data/manifests --hours 1 5 10 30 --seed 42 --preserve-test-tsv
 
 # 2. (TV1) Sinh vocab.json từ tập train đầy đủ (dùng chung cho B0-G / B0-L, vocab_size=94)
 python -m src.data.tokenizer --manifest data/manifests/train_30h.tsv --out data/manifests/vocab.json --split train

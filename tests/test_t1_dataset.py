@@ -8,7 +8,13 @@ import torch
 from torch.utils.data import DataLoader
 
 from scripts.train_b0 import main as train_b0_main
-from src.data.dataset import MANIFEST_COLUMNS, VSRDataset, collate_fn
+from src.data.dataset import (
+    MANIFEST_COLUMNS,
+    LengthBucketBatchSampler,
+    TimeMasking,
+    VSRDataset,
+    collate_fn,
+)
 from src.data.tokenizer import CharTokenizer
 from src.models.vsr_seq2seq import build_vsr_seq2seq
 from src.train.config_io import save_yaml
@@ -317,6 +323,136 @@ class TestVSRDatasetAndIntegration(unittest.TestCase):
             cli_summary = train_b0_main(["--config", str(cfg_path)])
             self.assertEqual(cli_summary["best_epoch"], 1)
             self.assertTrue((root / "cli_runs" / "b0_gru_real_seed7" / "predictions_test.jsonl").is_file())
+
+    def test_time_masking_3d_4d_train_only_and_short_clip_safety(self):
+        tm_mean = TimeMasking(
+            num_masks=2, max_mask_ratio=0.15, max_total_ratio=0.30, fill_mode="mean", p=1.0
+        )
+        tm_zero = TimeMasking(
+            num_masks=2, max_mask_ratio=0.15, max_total_ratio=0.30, fill_mode="zero", p=1.0
+        )
+
+        # 3D (T, H, W)
+        vid3 = torch.arange(1, 20 * 8 * 8 + 1, dtype=torch.float32).reshape(20, 8, 8)
+        vid3_orig = vid3.clone()
+        out3 = tm_mean(vid3, augment=True, generator=torch.Generator().manual_seed(0))
+        self.assertEqual(out3.shape, vid3.shape)
+        self.assertTrue(torch.equal(vid3, vid3_orig))  # Không mutate input in-place.
+        # Ít nhất 70% frame giữ nguyên (không bao giờ che toàn bộ chuỗi).
+        unchanged_frames_3d = [t for t in range(20) if torch.equal(out3[t], vid3[t])]
+        self.assertGreaterEqual(len(unchanged_frames_3d), 14)
+        self.assertLess(len(unchanged_frames_3d), 20)
+
+        # Không che khi augment=False hoặc is_train=False.
+        self.assertTrue(torch.equal(tm_mean(vid3, augment=False), vid3))
+        self.assertTrue(torch.equal(tm_mean(vid3, is_train=False), vid3))
+
+        # 4D (C, T, H, W) - format chuẩn của VSRDataset.
+        vid4 = torch.ones((1, 20, 8, 8), dtype=torch.float32) * 3.0
+        out4_zero = tm_zero(vid4, is_train=True, generator=torch.Generator().manual_seed(1))
+        self.assertEqual(out4_zero.shape, vid4.shape)
+        masked_frames_4d = [t for t in range(20) if torch.all(out4_zero[0, t] == 0.0)]
+        self.assertGreaterEqual(len(masked_frames_4d), 1)
+        self.assertLessEqual(len(masked_frames_4d), 6)
+
+        # An toàn với clip cực ngắn (T=1, 2, 5): không bao giờ che toàn bộ chuỗi.
+        for short_t in (1, 2, 5):
+            short_vid = torch.ones((1, short_t, 8, 8), dtype=torch.float32) * 5.0
+            out_short = tm_zero(short_vid, augment=True)
+            self.assertEqual(out_short.shape, short_vid.shape)
+            self.assertTrue(torch.any(out_short != 0.0))
+
+        # VSRDataset chỉ áp dụng TimeMasking ở split="train", bỏ qua ở val/test.
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            train_tsv, val_tsv, _, vocab_path = self._make_sample_set(root)
+            tok = CharTokenizer.load(vocab_path)
+            tm_ds = TimeMasking(num_masks=2, max_mask_ratio=0.25, max_total_ratio=0.40, fill_mode="zero", p=1.0)
+            train_ds = VSRDataset(
+                train_tsv, tokenizer=tok, split="train", hflip_prob=0.0, time_mask=tm_ds, root_dir=root
+            )
+            val_ds = VSRDataset(
+                val_tsv, tokenizer=tok, split="val", time_mask=tm_ds, root_dir=root
+            )
+            val_item = val_ds[0]["video"]
+            raw_roi = np.load(root / "data/processed/roi/lrs3/val_01.npy")
+            center_cropped = raw_roi[:, 4:92, 4:92].astype(np.float32) / 255.0
+            expected_val = torch.from_numpy((center_cropped - val_ds.mean) / val_ds.std).unsqueeze(0)
+            self.assertTrue(torch.allclose(val_item, expected_val, atol=1e-6))
+            # train_ds vẫn trả tensor shape hợp lệ (1, T, 88, 88)
+            tr_item = train_ds[1]["video"]
+            self.assertEqual(tr_item.shape, (1, 8, 88, 88))
+
+    def test_length_bucket_batch_sampler_completeness_determinism_and_padding_reduction(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _train_tsv, _, _, vocab_path = self._make_sample_set(root)
+            tok = CharTokenizer.load(vocab_path)
+            # Tạo dataset giả lập 64 mẫu với độ dài đa dạng trong manifest mà không cần đọc .npy.
+            rows = []
+            rng = np.random.default_rng(123)
+            lengths_in_manifest = rng.integers(15, 201, size=64).tolist()
+            for idx, n_frames in enumerate(lengths_in_manifest):
+                rows.append(
+                    {
+                        "id": f"c_{idx:03d}",
+                        "video_path": f"v_{idx:03d}.mp4",
+                        "roi_path": f"data/processed/roi/lrs3/c_{idx:03d}.npy",
+                        "num_frames": n_frames,
+                        "duration_sec": round(n_frames / 25.0, 4),
+                        "speaker_id": f"s{idx % 4}",
+                        "transcript": "xin chào",
+                        "split": "train",
+                    }
+                )
+            big_manifest = root / "big_train.tsv"
+            _write_manifest(big_manifest, rows)
+            ds = VSRDataset(
+                big_manifest, tokenizer=tok, split="train", root_dir=root, validate_paths=False
+            )
+            lengths = ds.get_frame_lengths()
+            self.assertEqual(lengths, lengths_in_manifest)
+
+            sampler = LengthBucketBatchSampler(
+                lengths, batch_size=4, bucket_multiplier=8, shuffle=True, drop_last=False, seed=42
+            )
+            self.assertEqual(len(sampler), 16)
+
+            sampler.set_epoch(0)
+            batches_ep0_a = list(sampler)
+            sampler.set_epoch(0)
+            batches_ep0_b = list(sampler)
+            self.assertEqual(batches_ep0_a, batches_ep0_b)
+
+            sampler.set_epoch(1)
+            batches_ep1 = list(sampler)
+            self.assertNotEqual(batches_ep0_a, batches_ep1)
+
+            # Bao phủ 100% index không trùng, không thiếu.
+            flat_ep0 = [idx for b in batches_ep0_a for idx in b]
+            self.assertEqual(sorted(flat_ep0), list(range(64)))
+
+            # drop_last=True với N không chia hết.
+            sampler_drop = LengthBucketBatchSampler(
+                lengths[:62], batch_size=4, bucket_multiplier=4, shuffle=True, drop_last=True, seed=42
+            )
+            self.assertEqual(len(sampler_drop), 15)
+            batches_drop = list(sampler_drop)
+            self.assertEqual(len(batches_drop), 15)
+            self.assertTrue(all(len(b) == 4 for b in batches_drop))
+
+            # So sánh lượng padding: LengthBucketBatchSampler phải giảm padding rõ rệt so với random batching.
+            def _total_padding(batch_list: list[list[int]]) -> int:
+                pad = 0
+                for b in batch_list:
+                    max_l = max(lengths[i] for i in b)
+                    pad += sum(max_l - lengths[i] for i in b)
+                return pad
+
+            rand_gen = np.random.default_rng(7)
+            perm = rand_gen.permutation(64).tolist()
+            random_batches = [perm[i : i + 4] for i in range(0, 64, 4)]
+            self.assertLess(_total_padding(batches_ep0_a), _total_padding(random_batches))
 
 
 if __name__ == "__main__":

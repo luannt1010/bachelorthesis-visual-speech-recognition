@@ -1,9 +1,11 @@
 {
   "tokenizer_type": "char",
-  "version": 1,
+  "version": 2,
   "vocab_size": 94,
-  "lowercase": false,
-  "collapse_whitespace": false,
+  "normalize": true,
+  "lowercase": true,
+  "strip_punctuation": true,
+  "collapse_whitespace": true,
   "special_tokens": {
     "pad_token": "<PAD>",
     "bos_token": "<BOS>",

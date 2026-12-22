@@ -44,5 +44,7 @@ preprocessing:
   strip_audio: true
   input_modality: visual_only
   grayscale: true
-  min_duration_sec: 0.4
-  max_duration_sec: 25.0
+  # Gate 1 lọc sạch [0.6s, 8.0s] từ dữ liệu sẵn có (6.58h / 19.57h) để dùng lại gói ROI Drive;
+  # Gate 2 sẽ mở rộng dữ liệu nguồn lên >= 45h sạch.
+  min_duration_sec: 0.6
+  max_duration_sec: 8.0

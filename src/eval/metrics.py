@@ -11,6 +11,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+VIETNAMESE_TONE_MARKS: frozenset[str] = frozenset(
+    {"\u0300", "\u0301", "\u0309", "\u0303", "\u0323"}
+)
+
 
 @dataclass(frozen=True)
 class EditCounts:
@@ -39,6 +43,7 @@ def normalize_text(
     *,
     lowercase: bool = True,
     strip_punctuation: bool = True,
+    collapse_whitespace: bool = True,
 ) -> str:
     """Chuẩn hóa văn bản NFC, bảo toàn dấu tiếng Việt, gọn khoảng trắng và hạ chữ thường."""
     if not isinstance(text, str):
@@ -57,8 +62,61 @@ def normalize_text(
         normalized = "".join(cleaned_chars)
 
     if lowercase:
-        normalized = normalized.lower()
-    return " ".join(normalized.split())
+        normalized = unicodedata.normalize("NFC", normalized.lower())
+    if collapse_whitespace:
+        return " ".join(normalized.split())
+    return normalized
+
+
+def strip_vietnamese_tones(text: str) -> str:
+    """Loại bỏ đúng 5 dấu thanh điệu tiếng Việt, giữ nguyên nguyên âm phụ (ă, â, ê, ô, ơ, ư) và đ."""
+    if not isinstance(text, str):
+        raise TypeError(f"Expected str text, got {type(text).__name__}")
+    nfd = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if ch not in VIETNAMESE_TONE_MARKS)
+    return unicodedata.normalize("NFC", stripped)
+
+
+def strip_all_vietnamese_diacritics(text: str) -> str:
+    """Loại bỏ toàn bộ dấu thanh và dấu phụ tiếng Việt (bao gồm đ/Đ -> d/D) về ASCII gốc."""
+    if not isinstance(text, str):
+        raise TypeError(f"Expected str text, got {type(text).__name__}")
+    nfd = unicodedata.normalize("NFD", text)
+    stripped = "".join(
+        "d" if ch == "đ" else ("D" if ch == "Đ" else ch)
+        for ch in nfd
+        if unicodedata.category(ch) != "Mn"
+    )
+    return unicodedata.normalize("NFC", stripped)
+
+
+def _extract_tone_marks(word: str) -> tuple[str, ...]:
+    nfd = unicodedata.normalize("NFD", word)
+    return tuple(ch for ch in nfd if ch in VIETNAMESE_TONE_MARKS)
+
+
+def _build_levenshtein_dp(
+    ref_tokens: Sequence[Any],
+    hyp_tokens: Sequence[Any],
+) -> list[list[int]]:
+    m = len(ref_tokens)
+    n = len(hyp_tokens)
+    dp: list[list[int]] = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        dp[i][0] = i
+    for j in range(n + 1):
+        dp[0][j] = j
+
+    for i in range(1, m + 1):
+        r_i = ref_tokens[i - 1]
+        prev_row = dp[i - 1]
+        curr_row = dp[i]
+        for j in range(1, n + 1):
+            if r_i == hyp_tokens[j - 1]:
+                curr_row[j] = prev_row[j - 1]
+            else:
+                curr_row[j] = min(prev_row[j - 1], prev_row[j], curr_row[j - 1]) + 1
+    return dp
 
 
 def levenshtein_alignment(
@@ -88,24 +146,7 @@ def levenshtein_alignment(
             hyp_length=0,
         )
 
-    dp: list[list[int]] = [[0] * (n + 1) for _ in range(m + 1)]
-    for i in range(m + 1):
-        dp[i][0] = i
-    for j in range(n + 1):
-        dp[0][j] = j
-
-    for i in range(1, m + 1):
-        r_i = ref_tokens[i - 1]
-        prev_row = dp[i - 1]
-        curr_row = dp[i]
-        for j in range(1, n + 1):
-            if r_i == hyp_tokens[j - 1]:
-                curr_row[j] = prev_row[j - 1]
-            else:
-                sub_cost = prev_row[j - 1]
-                del_cost = prev_row[j]
-                ins_cost = curr_row[j - 1]
-                curr_row[j] = min(sub_cost, del_cost, ins_cost) + 1
+    dp = _build_levenshtein_dp(ref_tokens, hyp_tokens)
 
     # Truy vết để tách chính xác H, S, D, I sao cho S + D + I == dp[m][n].
     # Ưu tiên del/ins trước sub khi hòa chi phí để giữ nguyên các từ khớp thật (tối đa hóa H).
@@ -135,6 +176,233 @@ def levenshtein_alignment(
         ref_length=m,
         hyp_length=n,
     )
+
+
+def _align_matched_pairs(
+    ref_tokens: Sequence[Any],
+    hyp_tokens: Sequence[Any],
+) -> list[tuple[int, int]]:
+    """Trả về danh sách cặp chỉ số ``(ref_idx, hyp_idx)`` khớp nhau theo căn chỉnh Levenshtein."""
+    m = len(ref_tokens)
+    n = len(hyp_tokens)
+    if m == 0 or n == 0:
+        return []
+
+    dp = _build_levenshtein_dp(ref_tokens, hyp_tokens)
+    i, j = m, n
+    matches: list[tuple[int, int]] = []
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and ref_tokens[i - 1] == hyp_tokens[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+            matches.append((i - 1, j - 1))
+            i -= 1
+            j -= 1
+        elif i > 0 and dp[i][j] == dp[i - 1][j] + 1:
+            i -= 1
+        elif j > 0 and dp[i][j] == dp[i][j - 1] + 1:
+            j -= 1
+        else:
+            i -= 1
+            j -= 1
+    matches.reverse()
+    return matches
+
+
+def _safe_corpus_cer(refs: Sequence[str], hyps: Sequence[str]) -> float:
+    total_edits = 0
+    total_chars = 0
+    for ref, hyp in zip(refs, hyps, strict=True):
+        counts = levenshtein_alignment(list(ref), list(hyp))
+        total_edits += counts.edits
+        total_chars += counts.ref_length
+    if total_chars == 0:
+        return 0.0 if total_edits == 0 else 1.0
+    return total_edits / total_chars
+
+
+def _compute_repetition_rate_normalized(
+    norm_preds: Sequence[str],
+    *,
+    max_ngram: int = 3,
+) -> dict[str, Any]:
+    if max_ngram < 1:
+        raise ValueError(f"max_ngram must be >= 1, got {max_ngram}")
+    if not norm_preds:
+        return {
+            "repetition_rate": 0.0,
+            "repeated_token_ratio": 0.0,
+            "n_repeated_samples": 0,
+            "n_samples": 0,
+        }
+
+    n_repeated_samples = 0
+    total_repeated_tokens = 0
+    total_tokens = 0
+
+    for norm in norm_preds:
+        tokens = norm.split()
+        t_len = len(tokens)
+        total_tokens += t_len
+        repeated_positions: set[int] = set()
+        for n in range(1, min(max_ngram, t_len // 2) + 1):
+            for i in range(t_len - 2 * n + 1):
+                if tokens[i : i + n] == tokens[i + n : i + 2 * n]:
+                    repeated_positions.update(range(i + n, i + 2 * n))
+        if repeated_positions:
+            n_repeated_samples += 1
+            total_repeated_tokens += len(repeated_positions)
+
+    return {
+        "repetition_rate": float(n_repeated_samples / len(norm_preds)),
+        "repeated_token_ratio": float(total_repeated_tokens / total_tokens)
+        if total_tokens > 0
+        else 0.0,
+        "n_repeated_samples": int(n_repeated_samples),
+        "n_samples": len(norm_preds),
+    }
+
+
+def compute_repetition_rate(
+    predictions: Sequence[str],
+    *,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+    max_ngram: int = 3,
+) -> dict[str, Any]:
+    """Phát hiện lặp unigram/bigram/trigram liên tiếp bất thường trong dự đoán."""
+    if isinstance(predictions, (str, bytes)):
+        raise TypeError("predictions must be a sequence of strings, not str/bytes")
+    norm_preds = [
+        normalize_text(pred, lowercase=lowercase, strip_punctuation=strip_punctuation)
+        for pred in predictions
+    ]
+    return _compute_repetition_rate_normalized(norm_preds, max_ngram=max_ngram)
+
+
+def _compute_length_ratio_normalized(
+    norm_refs: Sequence[str],
+    norm_preds: Sequence[str],
+) -> dict[str, Any]:
+    total_pred_words = sum(len(pred.split()) for pred in norm_preds)
+    total_ref_words = sum(len(ref.split()) for ref in norm_refs)
+    total_pred_chars = sum(len(pred) for pred in norm_preds)
+    total_ref_chars = sum(len(ref) for ref in norm_refs)
+
+    return {
+        "len_ratio": float(total_pred_words / total_ref_words)
+        if total_ref_words > 0
+        else 0.0,
+        "char_len_ratio": float(total_pred_chars / total_ref_chars)
+        if total_ref_chars > 0
+        else 0.0,
+        "total_pred_words": int(total_pred_words),
+        "total_ref_words": int(total_ref_words),
+        "total_pred_chars": int(total_pred_chars),
+        "total_ref_chars": int(total_ref_chars),
+    }
+
+
+def compute_length_ratio(
+    references: Sequence[str],
+    predictions: Sequence[str],
+    *,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+) -> dict[str, Any]:
+    """Tính tỷ lệ độ dài dự đoán / tham chiếu theo từ (``len_ratio``) và ký tự (``char_len_ratio``)."""
+    if isinstance(references, (str, bytes)) or isinstance(predictions, (str, bytes)):
+        raise TypeError("references and predictions must be sequences of strings")
+    if len(references) != len(predictions):
+        raise ValueError(
+            f"references ({len(references)}) and predictions ({len(predictions)}) must have equal length"
+        )
+    norm_refs = [
+        normalize_text(ref, lowercase=lowercase, strip_punctuation=strip_punctuation)
+        for ref in references
+    ]
+    norm_preds = [
+        normalize_text(pred, lowercase=lowercase, strip_punctuation=strip_punctuation)
+        for pred in predictions
+    ]
+    return _compute_length_ratio_normalized(norm_refs, norm_preds)
+
+
+def _compute_diacritic_metrics_normalized(
+    norm_refs: Sequence[str],
+    norm_preds: Sequence[str],
+    *,
+    corpus_cer: float | None = None,
+) -> dict[str, Any]:
+    if not norm_refs:
+        return {
+            "base_char_cer": 0.0,
+            "tone_cer_delta": 0.0,
+            "no_diacritic_cer": 0.0,
+            "diacritic_cer_delta": 0.0,
+            "tone_error_rate": 0.0,
+            "matched_base_words": 0,
+            "tone_errors": 0,
+        }
+
+    cer_val = _safe_corpus_cer(norm_refs, norm_preds) if corpus_cer is None else float(corpus_cer)
+
+    toneless_refs = [strip_vietnamese_tones(ref) for ref in norm_refs]
+    toneless_preds = [strip_vietnamese_tones(pred) for pred in norm_preds]
+    base_char_cer = _safe_corpus_cer(toneless_refs, toneless_preds)
+
+    ascii_refs = [strip_all_vietnamese_diacritics(ref) for ref in norm_refs]
+    ascii_preds = [strip_all_vietnamese_diacritics(pred) for pred in norm_preds]
+    no_diacritic_cer = _safe_corpus_cer(ascii_refs, ascii_preds)
+
+    matched_base_words = 0
+    tone_errors = 0
+    for ref_norm, hyp_norm in zip(norm_refs, norm_preds, strict=True):
+        ref_words = ref_norm.split()
+        hyp_words = hyp_norm.split()
+        ref_bases = [strip_vietnamese_tones(w) for w in ref_words]
+        hyp_bases = [strip_vietnamese_tones(w) for w in hyp_words]
+        for r_idx, h_idx in _align_matched_pairs(ref_bases, hyp_bases):
+            matched_base_words += 1
+            if _extract_tone_marks(ref_words[r_idx]) != _extract_tone_marks(hyp_words[h_idx]):
+                tone_errors += 1
+
+    tone_error_rate = (
+        float(tone_errors / matched_base_words) if matched_base_words > 0 else 0.0
+    )
+
+    return {
+        "base_char_cer": float(base_char_cer),
+        "tone_cer_delta": float(max(0.0, cer_val - base_char_cer)),
+        "no_diacritic_cer": float(no_diacritic_cer),
+        "diacritic_cer_delta": float(max(0.0, cer_val - no_diacritic_cer)),
+        "tone_error_rate": float(tone_error_rate),
+        "matched_base_words": int(matched_base_words),
+        "tone_errors": int(tone_errors),
+    }
+
+
+def compute_vietnamese_diacritic_metrics(
+    references: Sequence[str],
+    predictions: Sequence[str],
+    *,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+) -> dict[str, Any]:
+    """Tách lỗi ký tự nền, dấu phụ nguyên âm/đ và thanh điệu tiếng Việt."""
+    if isinstance(references, (str, bytes)) or isinstance(predictions, (str, bytes)):
+        raise TypeError("references and predictions must be sequences of strings")
+    if len(references) != len(predictions):
+        raise ValueError(
+            f"references ({len(references)}) and predictions ({len(predictions)}) must have equal length"
+        )
+    norm_refs = [
+        normalize_text(ref, lowercase=lowercase, strip_punctuation=strip_punctuation)
+        for ref in references
+    ]
+    norm_preds = [
+        normalize_text(pred, lowercase=lowercase, strip_punctuation=strip_punctuation)
+        for pred in predictions
+    ]
+    return _compute_diacritic_metrics_normalized(norm_refs, norm_preds)
 
 
 def score_sample(
@@ -183,6 +451,8 @@ def compute_corpus_metrics(
     n_empty_ref = 0
     seen_ids: set[str] = set()
     sample_rows: list[dict[str, Any]] = []
+    norm_refs: list[str] = []
+    norm_preds: list[str] = []
 
     for idx, record in enumerate(records):
         if not isinstance(record, Mapping):
@@ -213,6 +483,8 @@ def compute_corpus_metrics(
             lowercase=lowercase,
             strip_punctuation=strip_punctuation,
         )
+        norm_refs.append(scored["ref_norm"])
+        norm_preds.append(scored["hyp_norm"])
         wc: EditCounts = scored["word"]
         cc: EditCounts = scored["char"]
 
@@ -284,6 +556,12 @@ def compute_corpus_metrics(
     else:
         corpus_cer = char_edits / char_n
 
+    rep_metrics = _compute_repetition_rate_normalized(norm_preds)
+    len_metrics = _compute_length_ratio_normalized(norm_refs, norm_preds)
+    diacritic_metrics = _compute_diacritic_metrics_normalized(
+        norm_refs, norm_preds, corpus_cer=corpus_cer
+    )
+
     summary: dict[str, Any] = {
         "wer": float(corpus_wer),
         "cer": float(corpus_cer),
@@ -310,6 +588,15 @@ def compute_corpus_metrics(
         "n_empty_hyp": int(n_empty_hyp),
         "n_empty_ref": int(n_empty_ref),
         "wer_unit": "whitespace",
+        "repetition_rate": rep_metrics["repetition_rate"],
+        "repeated_token_ratio": rep_metrics["repeated_token_ratio"],
+        "len_ratio": len_metrics["len_ratio"],
+        "char_len_ratio": len_metrics["char_len_ratio"],
+        "base_char_cer": diacritic_metrics["base_char_cer"],
+        "tone_cer_delta": diacritic_metrics["tone_cer_delta"],
+        "no_diacritic_cer": diacritic_metrics["no_diacritic_cer"],
+        "diacritic_cer_delta": diacritic_metrics["diacritic_cer_delta"],
+        "tone_error_rate": diacritic_metrics["tone_error_rate"],
         "normalization": {
             "unicode_normalization": "NFC",
             "preserve_diacritics": True,

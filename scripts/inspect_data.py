@@ -282,6 +282,7 @@ def load_dataset_records(
     fps: float = DEFAULT_FPS,
     include_noisy_test: bool = False,
     lowercase: bool = True,
+    strip_punctuation: bool = True,
     test_speakers: set[str] | None = None,
 ) -> list[RawSampleRecord]:
     if dataset == "vicocktail":
@@ -291,6 +292,7 @@ def load_dataset_records(
             fps=fps,
             include_noisy_test=include_noisy_test,
             lowercase=lowercase,
+            strip_punctuation=strip_punctuation,
         )
     if dataset == "grid":
         return scan_grid_records(
@@ -298,6 +300,7 @@ def load_dataset_records(
             repo_root=repo_root,
             fps=fps,
             lowercase=lowercase,
+            strip_punctuation=strip_punctuation,
             test_speakers=test_speakers,
         )
     if dataset == "lrs3":
@@ -306,6 +309,7 @@ def load_dataset_records(
             repo_root=repo_root,
             fps=fps,
             lowercase=lowercase,
+            strip_punctuation=strip_punctuation,
         )
     raise ValueError(f"Unsupported dataset: {dataset!r}")
 

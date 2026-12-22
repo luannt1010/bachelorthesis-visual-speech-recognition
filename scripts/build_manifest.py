@@ -1,4 +1,4 @@
-"""Sinh bộ manifest `.tsv` 8 cột chuẩn VSR-VN (`T1-2`).
+"""Sinh và làm sạch bộ manifest `.tsv` 8 cột chuẩn VSR-VN (`T1-2` & `P2`).
 
 Schema bắt buộc (`docs/TASK_P1.md` mục 1.2):
   `id`, `video_path`, `roi_path`, `num_frames`, `duration_sec`, `speaker_id`, `transcript`, `split`
@@ -10,8 +10,8 @@ Assertion bắt buộc trước khi ghi (UTF-8, LF `\\n`):
   3. Sinh các tập con lồng nhau nghiêm ngặt:
      `overfit_16.tsv ⊂ train_1h.tsv ⊂ train_5h.tsv ⊂ train_10h.tsv` (hỗ trợ `--hours 1 5 10 30`),
      phân tầng theo `speaker_id` và độ dài câu.
-  4. `id` duy nhất không chứa `\\t\\r\\n:`, `transcript` 1 dòng chuẩn `NFC` bảo toàn dấu,
-     đường dẫn `video_path` và `roi_path` là POSIX tương đối tính từ gốc repo.
+  4. `id` duy nhất không chứa `\\t\\r\\n:`, `transcript` 1 dòng chuẩn `NFC` (+ hạ chữ thường + bỏ dấu câu
+     khi chuẩn hóa), đường dẫn `video_path` và `roi_path` là POSIX tương đối tính từ gốc repo.
 """
 
 from __future__ import annotations
@@ -22,9 +22,10 @@ import itertools
 import json
 import math
 import random
+import re
 import sys
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,10 +41,126 @@ from src.data.sources import (
     MANIFEST_COLUMNS,
     VALID_SPLITS,
     RawSampleRecord,
+    build_cleaned_manifest_summary,
     is_valid_clip_id,
+    read_manifest_tsv,
     safe_filename_component,
+    update_manifest_summary_file,
     validate_manifest_consistency,
     validate_relative_posix_path,
+)
+from src.eval.metrics import (
+    VIETNAMESE_TONE_MARKS,
+    normalize_text,
+    strip_vietnamese_tones,
+)
+
+DEFAULT_MIN_DURATION_SEC = 0.6
+DEFAULT_MAX_DURATION_SEC = 8.0
+
+_VIETNAMESE_VOWELS_TONELESS = frozenset("aăâeêioôơuưy")
+_VIETNAMESE_LETTERS_LOWER = frozenset(
+    "abcdeghiklmnopqrstuvxy"
+    "àáảãạăằắẳẵặâầấẩẫậ"
+    "èéẻẽẹêềếểễệ"
+    "ìíỉĩị"
+    "òóỏõọôồốổỗộơờớởỡợ"
+    "ùúủũụưừứửữự"
+    "ỳýỷỹỵđ"
+)
+_FOREIGN_LATIN_LETTERS = frozenset("fjwz")
+_TONE_MARKS_LIST = tuple(VIETNAMESE_TONE_MARKS)
+_TONE_HOI_NGA_NANG = frozenset({"\u0309", "\u0303", "\u0323"})
+_STOP_CODA_TONES = frozenset({"\u0301", "\u0323"})
+
+_VALID_VIETNAMESE_RIMES: frozenset[str] = frozenset(
+    {
+        "a", "ă", "â", "e", "ê", "i", "y", "o", "ô", "ơ", "u", "ư",
+        "ai", "ao", "au", "ay", "âu", "ây", "eo", "êu", "ia", "iu", "iêu", "yêu",
+        "oa", "oă", "oe", "oi", "oai", "oao", "oay", "oeo", "ôi", "ơi",
+        "ua", "uă", "uâ", "ue", "uê", "ui", "uo", "uô", "uơ", "uy", "uya", "uyê", "uyu",
+        "uây", "uôi", "uơi", "ưa", "ưi", "ưu", "ươ", "ươi", "ươu",
+        "ac", "ăc", "âc", "ec", "ic", "oc", "ôc", "uc", "ưc", "iêc", "oac", "oăc", "ooc", "ơc", "uôc", "ươc",
+        "ach", "êch", "ich", "oach", "uêch", "uych", "ych",
+        "am", "ăm", "âm", "em", "êm", "im", "om", "ôm", "ơm", "um", "ưm", "iêm", "yêm",
+        "oam", "oăm", "oem", "uôm", "ươm",
+        "an", "ăn", "ân", "en", "ên", "in", "on", "ôn", "ơn", "un", "ưn", "iên", "yên",
+        "oan", "oăn", "oen", "uân", "uên", "uôn", "uyn", "uyên", "ươn",
+        "ang", "ăng", "âng", "eng", "êng", "ing", "ong", "ông", "ung", "ưng", "iêng", "yêng",
+        "oang", "oăng", "oong", "uâng", "uông", "ương",
+        "anh", "ênh", "inh", "oanh", "uênh", "uynh", "ynh",
+        "ap", "ăp", "âp", "ep", "êp", "ip", "op", "ôp", "ơp", "up", "iêp", "oap", "oăp", "uôp", "uyp", "ươp",
+        "at", "ăt", "ât", "et", "êt", "it", "ot", "ôt", "ơt", "ut", "ưt", "yt", "iêt", "yêt",
+        "oat", "oăt", "oet", "uât", "uêt", "uôt", "uyt", "uyêt", "ươt",
+    }
+)
+_VI_ONSET_RE = re.compile(
+    r"^(ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdđghklmnpqrstvx])?(.*)$"
+)
+_CHAR_REPEAT_RE = re.compile(r"(.)\1\1")
+
+# Các âm tiết phiên âm tiếng Anh thuần ngoại lai (tránh đưa âm tiết tiếng Việt thông dụng như du/tu/bi/di/si/tôn/sen/rét/nét/in/mi/á).
+_STRONG_TRANSLIT_SYLLABLES: frozenset[str] = frozenset(
+    {
+        "sừn", "từn", "đừn", "mừn", "cừn", "dừn", "gừn", "lừn", "nừn", "vừn", "rừn", "bừn",
+        "phừn", "giừn", "ừn", "mần",
+        "pờ", "kờ", "xờ", "dờ",
+        "gút", "bốt", "chét",
+        "pít", "dít", "phít", "kít",
+        "pơ", "rơ", "gơ", "phơ",
+        "pi", "pu", "siu", "iu",
+        "en", "on", "ét", "đát", "oăn",
+        "phây", "pô", "gô",
+        "pe", "ge", "pót", "sóp", "pen",
+        "búc", "phôn", "sôn", "rôn",
+        "bai", "mớt", "ken", "hế",
+        "pa", "pê", "pát", "pết", "pốt", "pai", "pây", "pếch", "póc", "pao", "pốp", "pích", "pin",
+    }
+)
+_SOFT_TRANSLIT_SYLLABLES: frozenset[str] = _STRONG_TRANSLIT_SYLLABLES | frozenset(
+    {
+        "đờ", "sờ", "phờ", "rờ", "gờ", "vờ", "hờ",
+        "bờ", "cờ", "tờ", "lờ", "mờ", "sơ", "che", "mô", "sô", "nô", "lô",
+        "si", "di", "bi", "ki", "ri", "ti", "ni", "mi", "li", "phi", "xi",
+        "tu", "du", "bu", "ru", "nu", "mu", "lu", "vu", "phu", "diu", "niu",
+        "re", "de", "be", "se", "te", "ne", "me", "le", "ve", "ke",
+        "bo", "ro", "dô", "rô", "pho", "lây", "gây", "rây",
+        "cót", "tóp", "lót", "bót", "bít", "rít", "tít", "mít",
+        "phét", "sét", "tét", "lét", "bét", "đét", "két", "vét", "rét", "nét",
+        "com", "mon", "don", "sum", "phen", "nen", "vin", "linh", "kinh", "đinh",
+        "phai", "lát", "nát", "sâu", "lớp", "mát", "đích", "son",
+        "men", "sen", "ten", "ven", "in", "át", "út",
+        "ờ", "í", "á", "ó", "ú", "é", "gu", "gồ", "tôn", "côn", "đôn", "môn", "săm", "kem", "phin", "đai",
+    }
+)
+_VI_CORE_WORDS: frozenset[str] = frozenset(
+    {
+        "là", "của", "và", "có", "trong", "được", "các", "không", "những", "cho", "một", "với",
+        "này", "để", "mà", "thì", "mình", "bạn", "người", "tôi", "ta", "chúng", "anh", "em",
+        "chị", "nó", "họ", "ông", "bà", "cô", "chú", "con", "cái", "như", "rất", "đã", "sẽ",
+        "đang", "rồi", "khi", "ra", "vào", "lên", "xuống", "đi", "lại", "về", "ở", "tại",
+        "từ", "đến", "vì", "nên", "nếu", "nhưng", "hoặc", "hay", "cũng", "vẫn", "còn", "mới",
+        "làm", "nói", "biết", "thấy", "nhìn", "nghe", "nghĩ", "muốn", "cần", "phải",
+        "thể", "hơn", "nhất", "rằng", "đây", "đó", "đấy", "nào", "gì", "sao", "ai", "đâu",
+        "bao", "nhiều", "ít", "mọi", "tất", "cả", "mỗi", "từng", "khác", "cùng", "theo", "qua",
+        "sau", "trước", "giữa", "bên", "trên", "dưới", "ngoài", "lúc", "ngày", "năm", "tháng",
+        "giờ", "phút", "lần", "cách", "việc", "điều", "chuyện", "vấn", "đề", "phần", "bài",
+        "câu", "chữ", "tiếng", "việt", "nam", "nhà", "nước", "xã", "hội", "cuộc", "sống",
+        "thời", "gian", "thế", "giới", "học", "sinh", "viên", "công", "ty", "lớn", "nhỏ",
+        "tốt", "đẹp", "đúng", "sai", "thật", "sự", "chính", "quá", "lắm", "luôn",
+        "ngay", "thôi", "nhé", "nhá", "ạ", "ơi", "vậy", "chỉ", "hết", "xong", "mất",
+        "bị", "đều", "tự", "riêng", "chung", "đầu", "cuối", "nay", "mai", "hôm",
+        "bởi", "tuy", "dù", "chưa", "đừng", "hãy", "chắc", "hẳn", "vừa", "mấy",
+        "hai", "ba", "bốn", "sáu", "bảy", "tám", "chín", "mười", "trăm", "nghìn", "triệu",
+        "bằng", "nơi", "chỗ", "kia", "ấy", "nữa", "thêm", "tiên", "thứ", "cực", "kỳ", "kì",
+        "hơi", "khá", "ăn", "uống", "ngủ", "chơi", "xem", "đọc", "viết", "mua", "bán", "dùng",
+        "giúp", "mang", "đưa", "nhận", "lấy", "giữ", "bỏ", "mở", "đóng", "tìm", "gặp", "hỏi",
+        "trả", "lời", "yêu", "thích", "ghét", "sợ", "vui", "buồn", "khó", "dễ", "nhanh", "chậm",
+        "cao", "thấp", "dài", "ngắn", "rộng", "hẹp", "nặng", "nhẹ", "nóng", "lạnh", "sáng", "tối",
+        "trắng", "đen", "đỏ", "xanh", "vàng", "tình", "cảm", "gia", "đình", "mẹ", "cha", "bố",
+        "vợ", "chồng", "bác", "cháu", "thầy", "bộ", "phim", "quê", "nhớ", "chào", "xin",
+        "vâng", "ừ", "dạ", "ờ", "à", "nhỉ", "chứ", "nha", "hả", "cơ", "kìa",
+    }
 )
 
 
@@ -73,6 +190,152 @@ def _hour_tier_name(hours: float) -> str:
     if float(hours).is_integer():
         return f"train_{int(hours)}h"
     return f"train_{hours:g}h"
+
+
+def _is_valid_vietnamese_syllable(word: str) -> bool:
+    if not word or _CHAR_REPEAT_RE.search(word):
+        return False
+    if any(ch in _FOREIGN_LATIN_LETTERS or ch not in _VIETNAMESE_LETTERS_LOWER for ch in word):
+        return False
+
+    toneless = strip_vietnamese_tones(word)
+    if toneless.startswith("gi") and (
+        len(toneless) == 2 or toneless[2] not in _VIETNAMESE_VOWELS_TONELESS
+    ):
+        rime = toneless[1:]
+    elif toneless.startswith("qu"):
+        rime = toneless[2:]
+    else:
+        match = _VI_ONSET_RE.match(toneless)
+        if match is None:
+            return False
+        rime = match.group(2)
+
+    if rime not in _VALID_VIETNAMESE_RIMES:
+        return False
+
+    if rime.endswith(("c", "ch", "p", "t")):
+        tones = [
+            ch for ch in unicodedata.normalize("NFD", word) if ch in _TONE_MARKS_LIST
+        ]
+        if not tones or any(t not in _STOP_CODA_TONES for t in tones):
+            return False
+    return True
+
+
+def _is_orthographic_loan_syllable(word: str) -> bool:
+    toneless = strip_vietnamese_tones(word)
+    if toneless.endswith("ưn"):
+        return True
+    if toneless.startswith("p") and not toneless.startswith("ph"):
+        return True
+    if (
+        toneless.startswith("k")
+        and not toneless.startswith("kh")
+        and len(toneless) > 1
+        and toneless[1] not in "eêiy"
+    ):
+        return True
+    if (
+        toneless.startswith("c")
+        and not toneless.startswith("ch")
+        and len(toneless) > 1
+        and toneless[1] in "eêiy"
+    ):
+        return True
+    if (
+        toneless.startswith("g")
+        and not toneless.startswith(("gh", "gi"))
+        and len(toneless) > 1
+        and toneless[1] in "eêi"
+    ):
+        return True
+    return bool(
+        toneless.startswith("ng")
+        and not toneless.startswith("ngh")
+        and len(toneless) > 2
+        and toneless[2] in "eêi"
+    )
+
+
+def is_clean_vietnamese_transcript(text: str) -> bool:
+    """Phát hiện và loại bỏ transcript rỗng, ngoại lai/f-j-w-z, lặp rác hoặc phiên âm tiếng Anh."""
+    if not isinstance(text, str):
+        return False
+
+    normalized = normalize_text(text, lowercase=True, strip_punctuation=True)
+    words = normalized.split()
+    if len(words) < 1:
+        return False
+
+    alpha_words: list[str] = []
+    for word in words:
+        if word.isdigit():
+            continue
+        if any(ch in _FOREIGN_LATIN_LETTERS or ch not in _VIETNAMESE_LETTERS_LOWER for ch in word):
+            return False
+        if not _is_valid_vietnamese_syllable(word):
+            return False
+        alpha_words.append(word)
+
+    if len(alpha_words) < 1:
+        return False
+
+    n = len(alpha_words)
+    # Loại bỏ lặp từ/tiếng rác (ví dụ "la la la", "di di di di di"), miễn trừ từ phổ thông trong `_VI_CORE_WORDS`.
+    if n >= 3 and len(set(alpha_words)) == 1 and alpha_words[0] not in _VI_CORE_WORDS:
+        return False
+    consec = 1
+    for i in range(1, n):
+        if alpha_words[i] == alpha_words[i - 1]:
+            consec += 1
+            if consec >= 4 and alpha_words[i] not in _VI_CORE_WORDS:
+                return False
+        else:
+            consec = 1
+
+    ortho_loans = sum(1 for w in alpha_words if _is_orthographic_loan_syllable(w))
+    strong_hits = sum(
+        1
+        for w in alpha_words
+        if w in _STRONG_TRANSLIT_SYLLABLES or _is_orthographic_loan_syllable(w)
+    )
+    soft_hits = sum(
+        1
+        for w in alpha_words
+        if w in _SOFT_TRANSLIT_SYLLABLES or _is_orthographic_loan_syllable(w)
+    )
+    core_hits = sum(1 for w in alpha_words if w in _VI_CORE_WORDS)
+    hnn_hits = sum(
+        1
+        for w in alpha_words
+        if any(ch in _TONE_HOI_NGA_NANG for ch in unicodedata.normalize("NFD", w))
+    )
+
+    strong_ratio = strong_hits / n
+    soft_ratio = soft_hits / n
+    core_ratio = core_hits / n
+
+    if n >= 3:
+        if strong_ratio >= 0.40 and core_ratio < 0.50:
+            return False
+        if (
+            strong_ratio >= 0.30
+            and core_ratio < 0.25
+            and (ortho_loans >= 1 or strong_hits >= 2)
+        ):
+            return False
+        if soft_ratio >= 0.65 and core_hits == 0 and hnn_hits == 0:
+            return False
+        if strong_hits >= 1 and soft_hits >= 2 and hnn_hits == 0 and core_hits <= 1:
+            return False
+    if n >= 4 and strong_hits >= 2 and core_hits == 0:
+        return False
+    if n >= 4 and soft_ratio >= 0.40 and core_ratio < 0.40 and hnn_hits == 0:
+        return False
+    if n >= 4 and soft_ratio >= 0.50 and core_ratio <= 0.40 and hnn_hits == 0:
+        return False
+    return not (n >= 6 and soft_ratio >= 0.55 and core_ratio < 0.25)
 
 
 def _build_roi_path(
@@ -190,34 +453,77 @@ def stratified_select_by_hours(
     return sorted(selected, key=lambda r: (r.speaker_id, r.id))
 
 
+def _overfit_quality_key(row: ManifestRow) -> tuple[int, int, float, float, str]:
+    words = row.transcript.split()
+    in_compact_range = 0 if 1.0 <= row.duration_sec <= 5.0 else 1
+    has_loan = 1 if any(_is_orthographic_loan_syllable(w) or w in _SOFT_TRANSLIT_SYLLABLES for w in words) else 0
+    return (
+        in_compact_range,
+        has_loan,
+        abs(row.duration_sec - 2.5),
+        row.duration_sec,
+        row.id,
+    )
+
+
 def select_overfit_subset(
     rows: Sequence[ManifestRow],
     count: int = 16,
     seed: int = 42,
+    *,
+    preferred_ids: Sequence[str] = (),
 ) -> list[ManifestRow]:
-    """Chọn `count` clip ngắn-trung bình phân bổ đều theo speaker để kiểm thử overfit."""
+    """Chọn `count` clip sạch ngắn-trung bình phân bổ đều theo speaker để kiểm thử overfit."""
     if not rows or count <= 0:
         return []
     if len(rows) <= count:
-        return list(rows)
+        return sorted(rows, key=lambda r: (r.speaker_id, r.id))
+
+    by_id = {row.id: row for row in rows}
+    selected: list[ManifestRow] = []
+    used_ids: set[str] = set()
+    used_speakers: set[str] = set()
+
+    for cid in preferred_ids:
+        row = by_id.get(cid)
+        if row is None or row.id in used_ids:
+            continue
+        selected.append(row)
+        used_ids.add(row.id)
+        used_speakers.add(row.speaker_id)
+        if len(selected) >= count:
+            return sorted(selected, key=lambda r: (r.speaker_id, r.id))
 
     rng = random.Random(seed)
     by_speaker: dict[str, list[ManifestRow]] = defaultdict(list)
     for row in rows:
-        by_speaker[row.speaker_id].append(row)
+        if row.id not in used_ids:
+            by_speaker[row.speaker_id].append(row)
 
     speakers = sorted(by_speaker.keys())
     rng.shuffle(speakers)
     for spk in speakers:
-        # Ưu tiên clip ngắn vừa (nhanh chạy overfit nhưng không cụt) và ổn định theo seed.
-        by_speaker[spk].sort(key=lambda r: (abs(r.duration_sec - 2.5), r.duration_sec, r.id))
+        by_speaker[spk].sort(key=_overfit_quality_key)
 
-    selected: list[ManifestRow] = []
+    fresh_speakers = [spk for spk in speakers if spk not in used_speakers]
+    existing_speakers = [spk for spk in speakers if spk in used_speakers]
+
+    def _spk_priority(spk: str) -> tuple[int, int]:
+        best_row = by_speaker[spk][0]
+        q = _overfit_quality_key(best_row)
+        return (q[0], q[1])
+
+    fresh_speakers.sort(key=_spk_priority)
+    existing_speakers.sort(key=_spk_priority)
+    speaker_order = fresh_speakers + existing_speakers
+
     while len(selected) < count:
         progressed = False
-        for spk in speakers:
+        for spk in speaker_order:
             if by_speaker[spk]:
-                selected.append(by_speaker[spk].pop(0))
+                picked = by_speaker[spk].pop(0)
+                selected.append(picked)
+                used_ids.add(picked.id)
                 progressed = True
                 if len(selected) >= count:
                     break
@@ -373,6 +679,40 @@ def validate_manifests(
             )
 
 
+def _filter_records_with_stats(
+    records: Sequence[RawSampleRecord],
+    *,
+    min_duration_sec: float,
+    max_duration_sec: float,
+    filter_clean_transcript: bool,
+    preserve_test: bool = False,
+) -> tuple[list[RawSampleRecord], dict[str, int]]:
+    kept: list[RawSampleRecord] = []
+    stats: Counter[str] = Counter(
+        {
+            "duration_too_short": 0,
+            "duration_too_long": 0,
+            "garbage_transcript": 0,
+        }
+    )
+    for rec in records:
+        if preserve_test and rec.split == "test":
+            kept.append(rec)
+            continue
+        dur = float(rec.duration_sec or 0.0)
+        if dur < min_duration_sec:
+            stats["duration_too_short"] += 1
+            continue
+        if dur > max_duration_sec:
+            stats["duration_too_long"] += 1
+            continue
+        if filter_clean_transcript and not is_clean_vietnamese_transcript(rec.transcript):
+            stats["garbage_transcript"] += 1
+            continue
+        kept.append(rec)
+    return kept, dict(stats)
+
+
 def build_manifests_from_records(
     records: Sequence[RawSampleRecord],
     *,
@@ -384,8 +724,10 @@ def build_manifests_from_records(
     val_ratio: float = 0.2,
     overfit_size: int = 16,
     seed: int = 42,
-    min_duration_sec: float = 0.0,
-    max_duration_sec: float = 25.0,
+    min_duration_sec: float = DEFAULT_MIN_DURATION_SEC,
+    max_duration_sec: float = DEFAULT_MAX_DURATION_SEC,
+    filter_clean_transcript: bool | None = None,
+    preserve_test: bool = False,
     strict_proper_subsets: bool | None = None,
 ) -> tuple[dict[str, list[ManifestRow]], dict[str, Any]]:
     """Lọc hợp lệ, tách speaker độc lập, tạo tập con lồng nhau và kiểm tra assertions."""
@@ -394,29 +736,46 @@ def build_manifests_from_records(
     sorted_hours = sorted({float(h) for h in hours})
     if any(h <= 0 for h in sorted_hours):
         raise ValueError(f"All --hours values must be positive, got {sorted_hours}")
+    if min_duration_sec < 0 or max_duration_sec < min_duration_sec:
+        raise ValueError(
+            f"Invalid duration bounds [{min_duration_sec}, {max_duration_sec}]"
+        )
+
+    use_clean_filter = (
+        (dataset == "vicocktail")
+        if filter_clean_transcript is None
+        else bool(filter_clean_transcript)
+    )
 
     valid_records, error_rows, inspect_summary = inspect_records(
         records,
         raw_root=raw_root,
         repo_root=repo_root,
-        min_duration_sec=min_duration_sec,
-        max_duration_sec=max_duration_sec,
+        min_duration_sec=0.0,
+        max_duration_sec=float("inf"),
         verify_decode=False,
     )
-    if not valid_records:
+    filtered_records, filter_stats = _filter_records_with_stats(
+        valid_records,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+        filter_clean_transcript=use_clean_filter,
+        preserve_test=preserve_test,
+    )
+    if not filtered_records:
         raise ValueError("No valid records found after filtering")
 
-    test_pool = [r for r in valid_records if r.split == "test"]
+    test_pool = [r for r in filtered_records if r.split == "test"]
     test_speakers = {r.speaker_id for r in test_pool}
 
     val_pool_pre = [
-        r for r in valid_records if r.split == "val" and r.speaker_id not in test_speakers
+        r for r in filtered_records if r.split == "val" and r.speaker_id not in test_speakers
     ]
     val_speakers_pre = {r.speaker_id for r in val_pool_pre}
 
     train_pool = [
         r
-        for r in valid_records
+        for r in filtered_records
         if r.split == "train"
         and r.speaker_id not in test_speakers
         and r.speaker_id not in val_speakers_pre
@@ -489,26 +848,201 @@ def build_manifests_from_records(
         strict_proper_subsets=strict_flag,
     )
 
+    splits_summary = {
+        name: {
+            "num_samples": len(rows),
+            "num_speakers": len({r.speaker_id for r in rows}),
+            "total_frames": sum(r.num_frames for r in rows),
+            "duration_sec": round(sum(r.duration_sec for r in rows), 2),
+            "duration_hr": round(sum(r.duration_sec for r in rows) / 3600.0, 4),
+        }
+        for name, rows in manifests.items()
+    }
+    inspect_summary_annotated = dict(inspect_summary)
+    inspect_summary_annotated["scope"] = "pre_filter_raw_inspect"
     summary = {
         "dataset": dataset,
         "seed": seed,
         "hours_requested": sorted_hours,
         "strict_proper_subsets": strict_flag,
         "total_train_pool_hours": round(total_train_hours, 4),
-        "inspect_summary": inspect_summary,
-        "dropped_errors": len(error_rows),
-        "splits": {
-            name: {
-                "num_samples": len(rows),
-                "num_speakers": len({r.speaker_id for r in rows}),
-                "total_frames": sum(r.num_frames for r in rows),
-                "duration_sec": round(sum(r.duration_sec for r in rows), 2),
-                "duration_hr": round(sum(r.duration_sec for r in rows) / 3600.0, 4),
-            }
-            for name, rows in manifests.items()
+        "min_duration_sec": float(min_duration_sec),
+        "max_duration_sec": float(max_duration_sec),
+        "filter_clean_transcript": use_clean_filter,
+        "filter_config": {
+            "min_duration_sec": float(min_duration_sec),
+            "max_duration_sec": float(max_duration_sec),
+            "filter_clean_transcript": bool(use_clean_filter),
+            "preserve_test_tsv": bool(preserve_test),
         },
+        "filter_stats": filter_stats,
+        "inspect_summary": inspect_summary_annotated,
+        "cleaned_summary": build_cleaned_manifest_summary(splits_summary),
+        "dropped_errors": len(error_rows),
+        "splits": splits_summary,
     }
     return manifests, summary
+
+
+def _dict_to_manifest_row(
+    raw: Mapping[str, str],
+    *,
+    normalize_transcript_field: bool = True,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+) -> ManifestRow:
+    transcript = raw["transcript"]
+    if normalize_transcript_field:
+        transcript = normalize_text(
+            transcript,
+            lowercase=lowercase,
+            strip_punctuation=strip_punctuation,
+        )
+    return ManifestRow(
+        id=raw["id"].strip(),
+        video_path=raw["video_path"].strip(),
+        roi_path=raw["roi_path"].strip(),
+        num_frames=int(raw["num_frames"]),
+        duration_sec=round(float(raw["duration_sec"]), 4),
+        speaker_id=raw["speaker_id"].strip(),
+        transcript=transcript,
+        split=raw["split"].strip(),
+    )
+
+
+def clean_existing_manifests(
+    manifest_dir: Path,
+    *,
+    dataset: str = "vicocktail",
+    min_duration_sec: float = DEFAULT_MIN_DURATION_SEC,
+    max_duration_sec: float = DEFAULT_MAX_DURATION_SEC,
+    filter_clean_transcript: bool = True,
+    lowercase: bool = True,
+    strip_punctuation: bool = True,
+    overfit_size: int = 16,
+    seed: int = 42,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Lọc sạch các manifest train/val sẵn có (GIỮ NGUYÊN `test.tsv`), giữ lồng nhau nghiêm ngặt."""
+    manifest_dir = Path(manifest_dir).resolve()
+    tier_candidates = ["train_30h", "train_10h", "train_5h", "train_1h"]
+    present_tiers = [name for name in tier_candidates if (manifest_dir / f"{name}.tsv").is_file()]
+    if not present_tiers:
+        raise FileNotFoundError(f"No train_*.tsv manifests found in {manifest_dir}")
+
+    hour_tiers = [float(name.removeprefix("train_").removesuffix("h")) for name in present_tiers]
+
+    per_file_stats: dict[str, dict[str, int]] = {}
+    cleaned_manifests: dict[str, list[ManifestRow]] = {}
+
+    def _filter_manifest_rows(name: str, path: Path) -> list[ManifestRow]:
+        _, raw_rows = read_manifest_tsv(path)
+        kept: list[ManifestRow] = []
+        counts = {
+            "before": len(raw_rows),
+            "after": 0,
+            "duration_too_short": 0,
+            "duration_too_long": 0,
+            "garbage_transcript": 0,
+        }
+        for raw in raw_rows:
+            row = _dict_to_manifest_row(
+                raw,
+                normalize_transcript_field=True,
+                lowercase=lowercase,
+                strip_punctuation=strip_punctuation,
+            )
+            if row.duration_sec < min_duration_sec:
+                counts["duration_too_short"] += 1
+                continue
+            if row.duration_sec > max_duration_sec:
+                counts["duration_too_long"] += 1
+                continue
+            if filter_clean_transcript and not is_clean_vietnamese_transcript(row.transcript):
+                counts["garbage_transcript"] += 1
+                continue
+            kept.append(row)
+        counts["after"] = len(kept)
+        per_file_stats[name] = counts
+        return kept
+
+    for name in present_tiers:
+        cleaned_manifests[name] = _filter_manifest_rows(name, manifest_dir / f"{name}.tsv")
+
+    if (manifest_dir / "val.tsv").is_file():
+        cleaned_manifests["val"] = _filter_manifest_rows("val", manifest_dir / "val.tsv")
+
+    # Làm sạch overfit_16: giữ tối đa các clip sạch còn lại trong overfit_16, rồi bổ sung từ train_1h.
+    smallest_train_name = present_tiers[-1]
+    smallest_train_rows = cleaned_manifests[smallest_train_name]
+    overfit_path = manifest_dir / "overfit_16.tsv"
+    preferred_overfit_ids: list[str] = []
+    if overfit_path.is_file():
+        old_overfit_clean = _filter_manifest_rows("overfit_16", overfit_path)
+        preferred_overfit_ids = [r.id for r in old_overfit_clean]
+
+    cleaned_manifests["overfit_16"] = select_overfit_subset(
+        smallest_train_rows,
+        count=overfit_size,
+        seed=seed,
+        preferred_ids=preferred_overfit_ids,
+    )
+    if "overfit_16" in per_file_stats:
+        per_file_stats["overfit_16"]["after_refill"] = len(cleaned_manifests["overfit_16"])
+
+    # Đọc test.tsv chỉ để kiểm chứng đối xứng speaker/consistency, tuyệt đối KHÔNG ghi đè test.tsv.
+    test_path = manifest_dir / "test.tsv"
+    validation_bundle = dict(cleaned_manifests)
+    if test_path.is_file():
+        _, raw_test_rows = read_manifest_tsv(test_path)
+        validation_bundle["test"] = [
+            _dict_to_manifest_row(r, normalize_transcript_field=False) for r in raw_test_rows
+        ]
+
+    validate_manifests(
+        validation_bundle,
+        dataset=dataset,
+        hour_tiers=hour_tiers,
+        strict_proper_subsets=True,
+    )
+
+    for name, rows in cleaned_manifests.items():
+        write_manifest_tsv(manifest_dir / f"{name}.tsv", rows)
+
+    all_tsvs = [manifest_dir / f"{name}.tsv" for name in cleaned_manifests]
+    if test_path.is_file():
+        all_tsvs.append(test_path)
+    largest_tier = present_tiers[0]
+    largest_train_hours = round(
+        math.fsum(r.duration_sec for r in cleaned_manifests[largest_tier]) / 3600.0,
+        4,
+    )
+    update_manifest_summary_file(
+        manifest_dir,
+        all_tsvs,
+        create_if_missing=True,
+        filter_config={
+            "min_duration_sec": float(min_duration_sec),
+            "max_duration_sec": float(max_duration_sec),
+            "filter_clean_transcript": bool(filter_clean_transcript),
+            "preserve_test_tsv": True,
+        },
+        total_train_pool_hours=largest_train_hours,
+        inspect_scope="pre_filter_raw_inspect",
+        include_cleaned_summary=True,
+    )
+    validate_manifest_consistency(
+        all_tsvs,
+        target_fps=DEFAULT_FPS,
+        check_summary=True,
+        repo_root=repo_root,
+    )
+
+    return {
+        "manifest_dir": str(manifest_dir),
+        "per_file_stats": per_file_stats,
+        "overfit_16_speakers": len({r.speaker_id for r in cleaned_manifests["overfit_16"]}),
+    }
 
 
 def write_manifest_tsv(path: Path, rows: Sequence[ManifestRow]) -> Path:
@@ -539,13 +1073,17 @@ def write_manifests_bundle(
     out_dir: Path,
     manifests: Mapping[str, Sequence[ManifestRow]],
     summary: Mapping[str, Any],
+    *,
+    skip_files: Iterable[str] = (),
 ) -> dict[str, Path]:
     """Ghi toàn bộ tệp `.tsv` và `manifest_summary.json` vào `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    skip_set = set(skip_files)
     written: dict[str, Path] = {}
     for name, rows in manifests.items():
         target = out_dir / f"{name}.tsv"
-        write_manifest_tsv(target, rows)
+        if name not in skip_set or not target.is_file():
+            write_manifest_tsv(target, rows)
         written[name] = target
 
     summary_payload = dict(summary)
@@ -559,7 +1097,7 @@ def write_manifests_bundle(
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sinh bộ manifest 8 cột chống rò rỉ speaker và tập con lồng nhau (T1-2)."
+        description="Sinh bộ manifest 8 cột chống rò rỉ speaker và tập con lồng nhau (T1-2 & P2)."
     )
     parser.add_argument(
         "--dataset",
@@ -574,11 +1112,35 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--val-ratio", type=float, default=0.2)
     parser.add_argument("--overfit-size", type=int, default=16)
     parser.add_argument("--fps", type=float, default=DEFAULT_FPS)
-    parser.add_argument("--min-duration-sec", type=float, default=0.0)
-    parser.add_argument("--max-duration-sec", type=float, default=25.0)
+    parser.add_argument("--min-duration-sec", type=float, default=DEFAULT_MIN_DURATION_SEC)
+    parser.add_argument("--max-duration-sec", type=float, default=DEFAULT_MAX_DURATION_SEC)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--include-noisy-test", action="store_true")
     parser.add_argument("--preserve-case", action="store_true")
+    parser.add_argument("--keep-punctuation", action="store_true")
+    parser.add_argument(
+        "--preserve-test-tsv",
+        action="store_true",
+        help="Keep existing out_dir/test.tsv untouched when present.",
+    )
+    parser.add_argument(
+        "--clean-existing",
+        action="store_true",
+        help="Clean existing train_*.tsv, overfit_16.tsv, val.tsv in out_dir without touching test.tsv.",
+    )
+    parser.add_argument(
+        "--filter-clean-transcript",
+        dest="filter_clean_transcript",
+        action="store_true",
+        default=None,
+        help="Filter non-Vietnamese or English-transliteration garbage transcripts.",
+    )
+    parser.add_argument(
+        "--no-filter-clean-transcript",
+        dest="filter_clean_transcript",
+        action="store_false",
+        help="Disable Vietnamese transcript quality filter.",
+    )
     parser.add_argument("--test-speakers", nargs="*", default=None)
     parser.add_argument(
         "--strict-subsets",
@@ -598,17 +1160,48 @@ def main(argv: Iterable[str] | None = None) -> int:
     _configure_utf8_stdout()
     args = parse_args(argv)
     repo_root = args.repo_root.resolve()
-    raw_dir = (
-        args.raw_dir.resolve()
-        if args.raw_dir is not None
-        else (repo_root / "data" / "raw" / args.dataset).resolve()
-    )
     if args.out_dir is not None:
         out_dir = args.out_dir if args.out_dir.is_absolute() else (repo_root / args.out_dir)
     elif args.dataset == "vicocktail":
         out_dir = repo_root / "data" / "manifests"
     else:
         out_dir = repo_root / "data" / "manifests" / args.dataset
+
+    if args.clean_existing:
+        use_clean = (
+            (args.dataset == "vicocktail")
+            if args.filter_clean_transcript is None
+            else bool(args.filter_clean_transcript)
+        )
+        res = clean_existing_manifests(
+            out_dir,
+            dataset=args.dataset,
+            min_duration_sec=args.min_duration_sec,
+            max_duration_sec=args.max_duration_sec,
+            filter_clean_transcript=use_clean,
+            lowercase=not args.preserve_case,
+            strip_punctuation=not args.keep_punctuation,
+            overfit_size=args.overfit_size,
+            seed=args.seed,
+            repo_root=repo_root,
+        )
+        print("=" * 72)
+        print(f"[CleanManifests:{args.dataset}] Đã làm sạch tại: {out_dir.as_posix()} (test.tsv giữ nguyên)")
+        for fname, st in res["per_file_stats"].items():
+            print(
+                f"  - {fname:12s}: {st['before']:5d} -> {st['after']:5d} | "
+                f"duration_too_short={st['duration_too_short']}, "
+                f"duration_too_long={st['duration_too_long']}, "
+                f"garbage_transcript={st['garbage_transcript']}"
+            )
+        print("=" * 72)
+        return 0
+
+    raw_dir = (
+        args.raw_dir.resolve()
+        if args.raw_dir is not None
+        else (repo_root / "data" / "raw" / args.dataset).resolve()
+    )
 
     records = load_dataset_records(
         args.dataset,
@@ -617,6 +1210,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         fps=args.fps,
         include_noisy_test=bool(args.include_noisy_test),
         lowercase=not args.preserve_case,
+        strip_punctuation=not args.keep_punctuation,
         test_speakers=set(args.test_speakers or ()),
     )
     manifests, summary = build_manifests_from_records(
@@ -631,9 +1225,37 @@ def main(argv: Iterable[str] | None = None) -> int:
         seed=args.seed,
         min_duration_sec=args.min_duration_sec,
         max_duration_sec=args.max_duration_sec,
+        filter_clean_transcript=args.filter_clean_transcript,
+        preserve_test=bool(args.preserve_test_tsv),
         strict_proper_subsets=args.strict_subsets,
     )
-    written = write_manifests_bundle(out_dir, manifests, summary)
+
+    skip_files: list[str] = []
+    if args.preserve_test_tsv and (out_dir / "test.tsv").is_file():
+        skip_files.append("test")
+        _, raw_test_rows = read_manifest_tsv(out_dir / "test.tsv")
+        preserved_test_rows = [
+            _dict_to_manifest_row(r, normalize_transcript_field=False) for r in raw_test_rows
+        ]
+        # Kiểm tra 0% rò rỉ speaker_id/clip_id với test.tsv đang giữ trên đĩa trước khi ghi mọi tệp khác.
+        validation_manifests = dict(manifests)
+        validation_manifests["test"] = preserved_test_rows
+        validate_manifests(
+            validation_manifests,
+            dataset=args.dataset,
+            hour_tiers=sorted({float(h) for h in args.hours}),
+            strict_proper_subsets=bool(summary["strict_proper_subsets"]),
+        )
+        summary["splits"]["test"] = {
+            "num_samples": len(preserved_test_rows),
+            "num_speakers": len({r.speaker_id for r in preserved_test_rows}),
+            "total_frames": sum(r.num_frames for r in preserved_test_rows),
+            "duration_sec": round(sum(r.duration_sec for r in preserved_test_rows), 2),
+            "duration_hr": round(sum(r.duration_sec for r in preserved_test_rows) / 3600.0, 4),
+        }
+        summary["cleaned_summary"] = build_cleaned_manifest_summary(summary["splits"])
+
+    written = write_manifests_bundle(out_dir, manifests, summary, skip_files=skip_files)
     validate_manifest_consistency(
         list(written.values()),
         target_fps=args.fps,
@@ -641,8 +1263,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         repo_root=repo_root,
     )
 
+    fstats = summary["filter_stats"]
     print("=" * 72)
     print(f"[Manifest:{args.dataset}] Đã xuất {len(written)} tệp TSV tại: {out_dir.as_posix()}")
+    print(
+        f"  Filter [{args.min_duration_sec:.2f}s, {args.max_duration_sec:.2f}s]: "
+        f"duration_too_short={fstats['duration_too_short']}, "
+        f"duration_too_long={fstats['duration_too_long']}, "
+        f"garbage_transcript={fstats['garbage_transcript']}"
+    )
     for name, path in written.items():
         info = summary["splits"][name]
         print(
