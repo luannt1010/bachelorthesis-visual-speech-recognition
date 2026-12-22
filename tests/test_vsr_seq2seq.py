@@ -126,12 +126,76 @@ class TestVSRSeq2Seq(unittest.TestCase):
                     eos_id=EOS_ID,
                 )
                 self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+                self.assertEqual(model.frontend.norm_type, "batch")
+                self.assertEqual(len(model.frontend.backbone2d), 3)
+                self.assertIsNone(model.ctc_head)
                 self.assertIsInstance(model.encoder, BiGRUEncoder)
                 self.assertIsInstance(model.decoder, RNNDecoder)
                 self.assertIsInstance(model.decoder.decoder, expected_rnn)
                 self.assertEqual(model.encoder.out_dim, 256)
                 self.assertEqual(model.decoder.decoder.hidden_size, 256)
                 self.assertEqual(model.decoder.decoder.num_layers, 2)
+
+        for cfg_name, expected_rnn in (
+            ("p2_gru.yaml", nn.GRU),
+            ("p2_lstm.yaml", nn.LSTM),
+        ):
+            with self.subTest(config=cfg_name):
+                cfg = load_yaml(REPO_ROOT / "configs" / cfg_name)
+                model = build_vsr_seq2seq(
+                    cfg["model"],
+                    vocab_size=30,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                )
+                self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+                self.assertEqual(model.frontend.norm_type, "group")
+                self.assertEqual(len(model.frontend.backbone2d), 8)
+                self.assertIsNotNone(model.ctc_head)
+                self.assertIsInstance(model.decoder.decoder, expected_rnn)
+
+    def test_hybrid_ctc_head_and_ctc_greedy_decode(self):
+        model_cfg = small_model_config("bigru", "gru")
+        model_cfg["use_ctc"] = True
+        model = build_vsr_seq2seq(
+            model_cfg,
+            vocab_size=VOCAB_SIZE,
+            pad_id=PAD_ID,
+            bos_id=BOS_ID,
+            eos_id=EOS_ID,
+        )
+        self.assertIsNotNone(model.ctc_head)
+        attn_logits, ctc_logits, enc_mask = model.forward_with_ctc(
+            self.videos, self.video_lens, self.tgt_in
+        )
+        self.assertEqual(attn_logits.shape, (2, 4, VOCAB_SIZE))
+        self.assertEqual(ctc_logits.shape, (2, 5, VOCAB_SIZE))
+        self.assertEqual(enc_mask.shape, (2, 5))
+
+        loss = ctc_logits.square().mean() + attn_logits.square().mean()
+        loss.backward()
+        self.assertIsNotNone(model.ctc_head.weight.grad)
+
+        model.eval()
+        ctc_preds = model.ctc_greedy_decode(
+            self.videos, self.video_lens, blank_id=PAD_ID, pad_id=PAD_ID, eos_id=EOS_ID, bos_id=BOS_ID
+        )
+        self.assertEqual(ctc_preds.size(0), 2)
+        self.assertGreaterEqual(ctc_preds.size(1), 1)
+
+        # Ensure bos_id and eos_id are never emitted mid-sequence by CTC greedy decode
+        forced_logits = torch.full((1, 4, VOCAB_SIZE), -10.0)
+        forced_logits[0, 0, BOS_ID] = 10.0
+        forced_logits[0, 1, 5] = 10.0
+        forced_logits[0, 2, EOS_ID] = 10.0
+        forced_logits[0, 3, 6] = 10.0
+        forced_mask = torch.ones((1, 4), dtype=torch.bool)
+        decoded = VSRSeq2Seq.ctc_greedy_decode_from_logits(
+            forced_logits, forced_mask, blank_id=PAD_ID, pad_id=PAD_ID, eos_id=EOS_ID, bos_id=BOS_ID
+        )
+        self.assertNotIn(BOS_ID, decoded[0].tolist())
+        self.assertEqual(decoded[0, -1].item(), EOS_ID)
 
 
 if __name__ == "__main__":

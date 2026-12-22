@@ -73,8 +73,10 @@ class TestConfigAndTrainerB0(unittest.TestCase):
 
     def test_trainer_reduces_loss_on_dummy_batch_and_writes_all_artifacts(self):
         seed_everything(42, deterministic=False)
+        model_cfg = tiny_b0_cfg("gru")
+        model_cfg["use_ctc"] = True
         model = build_vsr_seq2seq(
-            tiny_b0_cfg("gru"),
+            model_cfg,
             vocab_size=VOCAB_SIZE,
             pad_id=PAD_ID,
             bos_id=BOS_ID,
@@ -195,6 +197,152 @@ class TestConfigAndTrainerB0(unittest.TestCase):
             self.assertTrue((run_dir / "predictions_test.jsonl").exists())
             self.assertTrue((run_dir / "resource.json").exists())
             self.assertEqual(summary["best_epoch"], 1)
+
+    def test_trainer_hybrid_ctc_scheduler_val_cer_and_ctc_only(self):
+        for ctc_weight in (0.3, 1.0):
+            with self.subTest(ctc_weight=ctc_weight):
+                seed_everything(42, deterministic=False)
+                model_cfg = tiny_b0_cfg("gru")
+                model_cfg["use_ctc"] = True
+                model = build_vsr_seq2seq(
+                    model_cfg,
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                )
+                train_loader = build_dummy_dataloader(
+                    num_samples=2,
+                    batch_size=2,
+                    min_frames=8,
+                    max_frames=10,
+                    roi_size=32,
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                    max_target_len=3,
+                    seed=42,
+                )
+                val_loader = build_dummy_dataloader(
+                    num_samples=2,
+                    batch_size=2,
+                    min_frames=8,
+                    max_frames=10,
+                    roi_size=32,
+                    vocab_size=VOCAB_SIZE,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                    max_target_len=3,
+                    seed=43,
+                )
+                with TemporaryDirectory() as tmpdir:
+                    trainer = VSRTrainer(
+                        model=model,
+                        pad_id=PAD_ID,
+                        bos_id=BOS_ID,
+                        eos_id=EOS_ID,
+                        run_dir=Path(tmpdir) / f"ctc_{ctc_weight}",
+                        train_cfg=TrainConfig(
+                            epochs=3,
+                            lr=1e-2,
+                            ctc_weight=ctc_weight,
+                            label_smoothing=0.1,
+                            warmup_epochs=1,
+                            scheduler_type="cosine",
+                            select_best_by="val_cer",
+                            device="cpu",
+                        ),
+                    )
+                    summary = trainer.fit(train_loader=train_loader, val_loader=val_loader)
+                    self.assertEqual(len(summary["history"]), 3)
+                    self.assertIn("val_cer", summary["history"][0])
+                    self.assertIsNotNone(summary["history"][0]["val_cer"])
+                    self.assertIn("lr", summary["history"][0])
+
+    def test_ctc_loss_mixed_empty_and_non_empty_batch_and_invalid_select_best_by(self):
+        model_cfg = tiny_b0_cfg("gru")
+        model_cfg["use_ctc"] = True
+        model = build_vsr_seq2seq(
+            model_cfg,
+            vocab_size=VOCAB_SIZE,
+            pad_id=PAD_ID,
+            bos_id=BOS_ID,
+            eos_id=EOS_ID,
+        )
+        with TemporaryDirectory() as tmpdir:
+            with self.assertRaises(ValueError):
+                VSRTrainer(
+                    model=model,
+                    pad_id=PAD_ID,
+                    bos_id=BOS_ID,
+                    eos_id=EOS_ID,
+                    run_dir=Path(tmpdir) / "bad_metric",
+                    train_cfg=TrainConfig(select_best_by="unknown_metric", device="cpu"),
+                )
+
+            trainer = VSRTrainer(
+                model=model,
+                pad_id=PAD_ID,
+                bos_id=BOS_ID,
+                eos_id=EOS_ID,
+                run_dir=Path(tmpdir) / "mixed_ctc",
+                train_cfg=TrainConfig(ctc_weight=0.3, device="cpu"),
+            )
+            ctc_logits = torch.randn(2, 6, VOCAB_SIZE, requires_grad=True)
+            enc_mask = torch.ones((2, 6), dtype=torch.bool)
+            # Sample 0 has valid tokens; Sample 1 is empty (only EOS/PAD).
+            tgt_out = torch.tensor(
+                [[4, 5, EOS_ID, PAD_ID], [EOS_ID, PAD_ID, PAD_ID, PAD_ID]],
+                dtype=torch.long,
+            )
+            loss = trainer._compute_ctc_loss(ctc_logits, enc_mask, tgt_out)
+            self.assertTrue(torch.isfinite(loss).item())
+            loss.backward()
+            self.assertIsNotNone(ctc_logits.grad)
+
+    def test_select_best_by_val_cer_ignores_none_cer_epochs(self):
+        model = build_vsr_seq2seq(
+            tiny_b0_cfg("gru"),
+            vocab_size=VOCAB_SIZE,
+            pad_id=PAD_ID,
+            bos_id=BOS_ID,
+            eos_id=EOS_ID,
+        )
+        train_loader = build_dummy_dataloader(
+            num_samples=2,
+            batch_size=2,
+            min_frames=6,
+            max_frames=8,
+            roi_size=32,
+            vocab_size=VOCAB_SIZE,
+            pad_id=PAD_ID,
+            bos_id=BOS_ID,
+            eos_id=EOS_ID,
+            max_target_len=3,
+            seed=1,
+        )
+        val_loader = train_loader
+        with TemporaryDirectory() as tmpdir:
+            trainer = VSRTrainer(
+                model=model,
+                pad_id=PAD_ID,
+                bos_id=BOS_ID,
+                eos_id=EOS_ID,
+                run_dir=Path(tmpdir) / "cer_none",
+                train_cfg=TrainConfig(
+                    epochs=2,
+                    lr=1e-3,
+                    select_best_by="val_cer",
+                    device="cpu",
+                ),
+            )
+            results = iter([(1.5, 0.92), (0.4, None)])
+            trainer.evaluate_validation = lambda loader, compute_cer_metric=True: next(results)
+            summary = trainer.fit(train_loader=train_loader, val_loader=val_loader)
+            self.assertEqual(summary["best_epoch"], 1)
+            self.assertAlmostEqual(summary["best_metric"], 0.92, places=6)
 
 
 if __name__ == "__main__":

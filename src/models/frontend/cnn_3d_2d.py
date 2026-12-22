@@ -1,8 +1,15 @@
-"""Visual frontend kết hợp Conv3D và CNN 2D (ResNet rút gọn) cho VSR (T2-1).
+"""Visual frontend kết hợp Conv3D và ResNet-18 2D cho VSR (T2-1, P2).
 
 Nhận chuỗi khung hình ROI môi dạng ``(B, 1, T, H, W)`` cùng độ dài thật
 ``video_lens (B,)`` và trích xuất chuỗi đặc trưng thị giác ``(B, T', D_vis)``
 cùng ``out_lens (B,)``.
+
+Cải tiến P2:
+- Nâng cấp backbone 2D lên chuẩn ResNet-18 (4 stage ``[2, 2, 2, 2]`` block, kênh ``(64, 128, 256, 512)``).
+- ``stem3d`` conv3d chạy trên input đã zero-mask frame padding; bước norm/pool của ``stem3d`` và toàn bộ
+  ``backbone2d`` lọc chỉ chạy trên các frame hợp lệ theo ``out_mask`` (kể cả khi ``eval``), đồng thời
+  hỗ trợ ``norm_type`` (``batch`` | ``group`` | ``layer``) để đảm bảo đầu ra bất biến theo lượng padding
+  trong batch.
 """
 
 from collections.abc import Sequence
@@ -11,10 +18,42 @@ import torch
 from torch import nn
 
 
-class _ResBlock2D(nn.Module):
-    """Khối Residual 2D gọn nhẹ cho nhánh trích đặc trưng theo từng frame."""
+def _make_norm2d(num_channels: int, norm_type: str = "batch") -> nn.Module:
+    norm = norm_type.lower()
+    if norm == "batch":
+        return nn.BatchNorm2d(num_channels)
+    if norm == "group":
+        groups = min(32, num_channels)
+        while groups > 1 and num_channels % groups != 0:
+            groups //= 2
+        return nn.GroupNorm(groups, num_channels)
+    if norm == "layer":
+        return nn.GroupNorm(1, num_channels)
+    raise ValueError(f"Unsupported norm_type: {norm_type!r} (expected 'group', 'batch', or 'layer')")
 
-    def __init__(self, in_channels: int, out_channels: int, stride: int = 1) -> None:
+
+def _make_norm3d(num_channels: int, norm_type: str = "batch") -> nn.Module:
+    norm = norm_type.lower()
+    if norm == "batch":
+        return nn.BatchNorm3d(num_channels)
+    if norm in ("group", "layer"):
+        groups = 1 if norm == "layer" else min(32, num_channels)
+        while groups > 1 and num_channels % groups != 0:
+            groups //= 2
+        return nn.GroupNorm(groups, num_channels)
+    raise ValueError(f"Unsupported norm_type: {norm_type!r} (expected 'group', 'batch', or 'layer')")
+
+
+class _ResBlock2D(nn.Module):
+    """Khối Residual 2D chuẩn ResNet BasicBlock cho nhánh trích đặc trưng theo từng frame."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        norm_type: str = "batch",
+    ) -> None:
         super().__init__()
         self.conv1 = nn.Conv2d(
             in_channels,
@@ -24,7 +63,7 @@ class _ResBlock2D(nn.Module):
             padding=1,
             bias=False,
         )
-        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.bn1 = _make_norm2d(out_channels, norm_type=norm_type)
         self.relu = nn.ReLU(inplace=True)
         self.conv2 = nn.Conv2d(
             out_channels,
@@ -34,7 +73,7 @@ class _ResBlock2D(nn.Module):
             padding=1,
             bias=False,
         )
-        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.bn2 = _make_norm2d(out_channels, norm_type=norm_type)
 
         if stride != 1 or in_channels != out_channels:
             self.shortcut: nn.Module = nn.Sequential(
@@ -45,7 +84,7 @@ class _ResBlock2D(nn.Module):
                     stride=stride,
                     bias=False,
                 ),
-                nn.BatchNorm2d(out_channels),
+                _make_norm2d(out_channels, norm_type=norm_type),
             )
         else:
             self.shortcut = nn.Identity()
@@ -57,7 +96,7 @@ class _ResBlock2D(nn.Module):
 
 
 class Conv3D2DFrontend(nn.Module):
-    """Frontend Conv3D (không gian–thời gian) nối tiếp CNN 2D theo từng frame.
+    """Frontend Conv3D (không gian–thời gian) nối tiếp ResNet-18 2D theo từng frame hợp lệ.
 
     Dùng ``AdaptiveAvgPool2d((1, 1))`` ở cuối để không phụ thuộc cứng vào kích
     thước ROI ``88x88``, thuận tiện khi thử nghiệm kích thước đầu vào khác nhau.
@@ -68,10 +107,12 @@ class Conv3D2DFrontend(nn.Module):
         in_channels: int = 1,
         stem_channels: int = 64,
         stage_channels: Sequence[int] = (64, 128, 256),
+        blocks_per_stage: Sequence[int] | None = None,
         out_dim: int = 256,
         temporal_kernel: int = 5,
         temporal_stride: int = 1,
         dropout: float = 0.0,
+        norm_type: str = "batch",
     ) -> None:
         super().__init__()
         if not stage_channels:
@@ -81,11 +122,26 @@ class Conv3D2DFrontend(nn.Module):
         if temporal_stride < 1:
             raise ValueError("temporal_stride must be positive")
 
+        if blocks_per_stage is None:
+            if len(stage_channels) == 4:
+                resolved_blocks = (2, 2, 2, 2)
+            else:
+                resolved_blocks = tuple(1 for _ in stage_channels)
+        else:
+            resolved_blocks = tuple(int(b) for b in blocks_per_stage)
+            if len(resolved_blocks) != len(stage_channels):
+                raise ValueError(
+                    "blocks_per_stage must have the same length as stage_channels"
+                )
+            if any(b < 1 for b in resolved_blocks):
+                raise ValueError("Each entry in blocks_per_stage must be >= 1")
+
         self.in_channels = in_channels
         self.out_dim = out_dim
         self.temporal_kernel = temporal_kernel
         self.temporal_stride = temporal_stride
         self.temporal_padding = temporal_kernel // 2
+        self.norm_type = norm_type
 
         self.stem3d = nn.Sequential(
             nn.Conv3d(
@@ -96,7 +152,7 @@ class Conv3D2DFrontend(nn.Module):
                 padding=(self.temporal_padding, 3, 3),
                 bias=False,
             ),
-            nn.BatchNorm3d(stem_channels),
+            _make_norm3d(stem_channels, norm_type=norm_type),
             nn.ReLU(inplace=True),
             nn.MaxPool3d(
                 kernel_size=(1, 3, 3),
@@ -105,12 +161,17 @@ class Conv3D2DFrontend(nn.Module):
             ),
         )
 
-        blocks = []
+        blocks: list[nn.Module] = []
         prev_ch = stem_channels
-        for idx, ch in enumerate(stage_channels):
-            stride = 1 if idx == 0 else 2
-            blocks.append(_ResBlock2D(prev_ch, ch, stride=stride))
-            prev_ch = ch
+        for stage_idx, (ch, num_blocks) in enumerate(
+            zip(stage_channels, resolved_blocks, strict=True)
+        ):
+            for block_idx in range(num_blocks):
+                stride = 2 if (stage_idx > 0 and block_idx == 0) else 1
+                blocks.append(
+                    _ResBlock2D(prev_ch, ch, stride=stride, norm_type=norm_type)
+                )
+                prev_ch = ch
         self.backbone2d = nn.Sequential(*blocks)
         self.pool2d = nn.AdaptiveAvgPool2d((1, 1))
         self.dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
@@ -157,17 +218,24 @@ class Conv3D2DFrontend(nn.Module):
         in_mask = in_steps[None, :] < lens_on_dev[:, None]
         masked_videos = videos.masked_fill(~in_mask[:, None, :, None, None], 0.0)
 
-        x = self.stem3d(masked_videos)  # (B, C_stem, T', H', W')
-        b, c, t_out, h_out, w_out = x.shape
-
-        x = x.permute(0, 2, 1, 3, 4).reshape(b * t_out, c, h_out, w_out)
-        x = self.backbone2d(x)
-        x = self.pool2d(x).flatten(1)  # (B * T', C_last)
-        x = self.proj(self.dropout(x)).reshape(b, t_out, self.out_dim)
+        x = self.stem3d[0](masked_videos)  # (B, C_stem, T', H_s, W_s)
+        b, _, t_out, _, _ = x.shape
 
         out_lens = self._compute_out_lens(lens_on_dev, max_out_len=t_out)
         out_steps = torch.arange(t_out, device=videos.device)
-        out_mask = out_steps[None, :] < out_lens[:, None]
-        feats = x.masked_fill(~out_mask.unsqueeze(-1), 0.0)
+        out_mask = out_steps[None, :] < out_lens[:, None]  # (B, T')
+
+        # Chỉ đưa các frame hợp lệ qua norm/pool của stem3d và backbone2d:
+        # tránh frame padding 0.0 làm nhiễu thống kê BatchNorm/GroupNorm kể cả khi eval.
+        valid_frames = x.permute(0, 2, 1, 3, 4)[out_mask]  # (N_valid, C_stem, H_s, W_s)
+        valid_frames = self.stem3d[1](valid_frames.unsqueeze(2)).squeeze(2)
+        valid_frames = self.stem3d[2](valid_frames)
+        valid_frames = self.stem3d[3](valid_frames.unsqueeze(2)).squeeze(2)
+        valid_feats = self.backbone2d(valid_frames)
+        valid_feats = self.pool2d(valid_feats).flatten(1)
+        valid_feats = self.proj(self.dropout(valid_feats))
+
+        feats = valid_feats.new_zeros((b, t_out, self.out_dim))
+        feats[out_mask] = valid_feats
 
         return feats, out_lens

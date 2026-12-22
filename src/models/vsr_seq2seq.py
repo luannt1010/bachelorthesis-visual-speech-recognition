@@ -1,7 +1,12 @@
-"""Model wrapper VSRSeq2Seq ghép Frontend, Encoder và Decoder từ config (T2-3).
+"""Model wrapper VSRSeq2Seq ghép Frontend, Encoder, Decoder và CTC head từ config (T2-3, P2).
 
 Cho phép thay đổi linh hoạt giữa B0-G, B0-L, P0 (ConformerEncoder) và P1
 (VideoViTFrontend) bằng cấu hình YAML mà không cần sửa vòng huấn luyện.
+
+Cải tiến P2:
+- Bổ sung ``ctc_head`` trên đầu ra Encoder để hỗ trợ Hybrid CTC/Attention
+  (``L = ctc_weight * L_CTC + (1 - ctc_weight) * L_CE``) và chế độ ``CTC-only``
+  (``ctc_weight = 1.0``) kèm ``ctc_greedy_decode``.
 """
 
 from collections.abc import Mapping
@@ -43,11 +48,30 @@ class VSRSeq2Seq(nn.Module):
         frontend: nn.Module,
         encoder: nn.Module,
         decoder: nn.Module,
+        *,
+        enc_dim: int | None = None,
+        ctc_vocab_size: int | None = None,
+        ctc_dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.frontend = frontend
         self.encoder = encoder
         self.decoder = decoder
+
+        resolved_enc_dim = (
+            enc_dim if enc_dim is not None else _infer_out_dim(encoder, 256)
+        )
+        resolved_vocab_size = ctc_vocab_size
+        if isinstance(resolved_vocab_size, int) and resolved_vocab_size > 0:
+            self.ctc_dropout = (
+                nn.Dropout(p=ctc_dropout) if ctc_dropout > 0.0 else nn.Identity()
+            )
+            self.ctc_head: nn.Module | None = nn.Linear(
+                resolved_enc_dim, resolved_vocab_size
+            )
+        else:
+            self.ctc_dropout = nn.Identity()
+            self.ctc_head = None
 
     def encode(
         self, videos: torch.Tensor, video_lens: torch.Tensor
@@ -55,6 +79,15 @@ class VSRSeq2Seq(nn.Module):
         feats, out_lens = self.frontend(videos, video_lens)
         enc_out, enc_mask = self.encoder(feats, out_lens)
         return enc_out, enc_mask
+
+    def encode_with_ctc(
+        self, videos: torch.Tensor, video_lens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.ctc_head is None:
+            raise RuntimeError("ctc_head is not initialized on this VSRSeq2Seq instance")
+        enc_out, enc_mask = self.encode(videos, video_lens)
+        ctc_logits = self.ctc_head(self.ctc_dropout(enc_out))
+        return enc_out, enc_mask, ctc_logits
 
     def forward(
         self,
@@ -64,6 +97,16 @@ class VSRSeq2Seq(nn.Module):
     ) -> torch.Tensor:
         enc_out, enc_mask = self.encode(videos, video_lens)
         return self.decoder(enc_out, enc_mask, tgt_in)
+
+    def forward_with_ctc(
+        self,
+        videos: torch.Tensor,
+        video_lens: torch.Tensor,
+        tgt_in: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        enc_out, enc_mask, ctc_logits = self.encode_with_ctc(videos, video_lens)
+        attn_logits = self.decoder(enc_out, enc_mask, tgt_in)
+        return attn_logits, ctc_logits, enc_mask
 
     @torch.no_grad()
     def greedy_decode(
@@ -75,6 +118,71 @@ class VSRSeq2Seq(nn.Module):
         enc_out, enc_mask = self.encode(videos, video_lens)
         return self.decoder.greedy_decode(enc_out, enc_mask, max_len=max_len)
 
+    @torch.no_grad()
+    def ctc_greedy_decode(
+        self,
+        videos: torch.Tensor,
+        video_lens: torch.Tensor,
+        blank_id: int = 0,
+        pad_id: int = 0,
+        eos_id: int = 2,
+        bos_id: int = 1,
+    ) -> torch.Tensor:
+        """Giải mã tham lam trên nhánh CTC: mask ``bos_id``/``eos_id``, gộp lặp và bỏ blank."""
+        _, enc_mask, ctc_logits = self.encode_with_ctc(videos, video_lens)
+        return self.ctc_greedy_decode_from_logits(
+            ctc_logits,
+            enc_mask,
+            blank_id=blank_id,
+            pad_id=pad_id,
+            eos_id=eos_id,
+            bos_id=bos_id,
+        )
+
+    @staticmethod
+    def ctc_greedy_decode_from_logits(
+        ctc_logits: torch.Tensor,
+        enc_mask: torch.Tensor,
+        blank_id: int = 0,
+        pad_id: int = 0,
+        eos_id: int = 2,
+        bos_id: int = 1,
+    ) -> torch.Tensor:
+        """Giải mã tham lam trực tiếp từ ``ctc_logits`` (tái sử dụng output encoder)."""
+        masked_logits = ctc_logits.clone()
+        vocab_size = masked_logits.size(-1)
+        for special_id in (bos_id, eos_id):
+            if 0 <= special_id < vocab_size:
+                masked_logits[..., special_id] = float("-inf")
+        pred_tokens = masked_logits.argmax(dim=-1)  # (B, T')
+        enc_lens = enc_mask.sum(dim=1).tolist()
+        skip_ids = {blank_id, pad_id, bos_id, eos_id}
+
+        decoded_seqs: list[list[int]] = []
+        for b_idx, seq_len in enumerate(enc_lens):
+            prev = None
+            seq: list[int] = []
+            for tok in pred_tokens[b_idx, : int(seq_len)].tolist():
+                if tok != prev and tok not in skip_ids:
+                    seq.append(tok)
+                prev = tok
+            seq.append(eos_id)
+            decoded_seqs.append(seq)
+
+        max_out = max((len(s) for s in decoded_seqs), default=1)
+        out = torch.full(
+            (len(decoded_seqs), max_out),
+            pad_id,
+            dtype=torch.long,
+            device=ctc_logits.device,
+        )
+        for b_idx, seq in enumerate(decoded_seqs):
+            if seq:
+                out[b_idx, : len(seq)] = torch.tensor(
+                    seq, dtype=torch.long, device=ctc_logits.device
+                )
+        return out
+
     def count_parameters(self, trainable_only: bool = False) -> int:
         if trainable_only:
             return sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -83,20 +191,53 @@ class VSRSeq2Seq(nn.Module):
 
 def build_frontend(cfg: Mapping[str, Any]) -> nn.Module:
     frontend_type = str(cfg.get("type", "conv3d_2d")).lower()
-    if frontend_type == "conv3d_2d":
+    if frontend_type in ("conv3d_2d", "resnet18_3d_2d"):
+        raw_blocks = cfg.get("blocks_per_stage")
+        blocks_per_stage = (
+            tuple(int(b) for b in raw_blocks) if raw_blocks is not None else None
+        )
+        default_stages = (64, 128, 256)
         return Conv3D2DFrontend(
             in_channels=int(cfg.get("in_channels", 1)),
             stem_channels=int(cfg.get("stem_channels", 64)),
-            stage_channels=tuple(int(c) for c in cfg.get("stage_channels", (64, 128, 256))),
+            stage_channels=tuple(
+                int(c) for c in cfg.get("stage_channels", default_stages)
+            ),
+            blocks_per_stage=blocks_per_stage,
             out_dim=int(cfg.get("out_dim", 256)),
             temporal_kernel=int(cfg.get("temporal_kernel", 5)),
             temporal_stride=int(cfg.get("temporal_stride", 1)),
             dropout=float(cfg.get("dropout", 0.0)),
+            norm_type=str(cfg.get("norm_type", "batch")),
         )
     if frontend_type == "video_vit":
         from src.models.frontend.video_vit import VideoViTFrontend
 
-        kwargs = {k: v for k, v in cfg.items() if k != "type"}
+        allowed_keys = {
+            "in_channels",
+            "img_size",
+            "patch_size",
+            "tubelet_size",
+            "temporal_stride",
+            "embed_dim",
+            "out_dim",
+            "num_layers",
+            "num_heads",
+            "mlp_ratio",
+            "dropout",
+            "pool",
+            "pretrained_name",
+            "pretrained_path",
+            "freeze_warmup_epochs",
+            "unfreeze_layers_per_epoch",
+            "unfreeze_step_epochs",
+        }
+        unknown_keys = sorted(set(cfg.keys()) - allowed_keys - {"type"})
+        if unknown_keys:
+            raise ValueError(
+                f"Unsupported video_vit frontend config keys: {unknown_keys}"
+            )
+        kwargs = {k: v for k, v in cfg.items() if k in allowed_keys}
         return VideoViTFrontend(**kwargs)
     raise ValueError(f"Unsupported frontend type: {frontend_type!r}")
 
@@ -181,4 +322,13 @@ def build_vsr_seq2seq(
         bos_id=bos_id,
         eos_id=eos_id,
     )
-    return VSRSeq2Seq(frontend=frontend, encoder=encoder, decoder=decoder)
+    use_ctc = bool(model_cfg.get("use_ctc", False))
+    ctc_dropout = float(model_cfg.get("ctc_dropout", 0.0))
+    return VSRSeq2Seq(
+        frontend=frontend,
+        encoder=encoder,
+        decoder=decoder,
+        enc_dim=d_enc,
+        ctc_vocab_size=vocab_size if use_ctc else None,
+        ctc_dropout=ctc_dropout,
+    )
