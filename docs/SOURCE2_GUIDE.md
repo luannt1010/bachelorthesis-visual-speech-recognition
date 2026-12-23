@@ -3,9 +3,9 @@
 ## 1. Điều kiện tiên quyết
 - Cài đầy đủ các gói Python trong `.venv`:
   ```powershell
-  .\.venv\Scripts\python.exe -m pip install yt-dlp yt-dlp-ejs faster-whisper opencv-python "mediapipe<0.10.30"
+  .\.venv\Scripts\python.exe -m pip install yt-dlp yt-dlp-ejs faster-whisper opencv-python mediapipe
   ```
-  > **Lưu ý về `mediapipe`:** các bản `mediapipe>=0.10.30` / `1.x` đã bỏ API `mp.solutions.face_mesh`. Cần cài `"mediapipe<0.10.30"` để dùng `--detector mediapipe` (mặc định). Nếu đang dùng bản `1.x` hoặc chưa có `mediapipe`, có thể truyền `--detector auto` hoặc `--detector opencv` (lưu ý `opencv_haar` không căn chỉnh góc nghiêng mắt nên cần kiểm tra kỹ Visual QA ở Mục 4).
+  > **Lưu ý về `mediapipe`:** `src/preprocess/mouth_roi.py` hỗ trợ cả `mediapipe<0.10.30` (`mp.solutions.face_mesh`) lẫn `mediapipe>=0.10.30` / `1.x` (`mp.tasks.vision.FaceLandmarker`, phù hợp Python 3.14+). Lần chạy đầu với bản `1.x` sẽ tự tải model `face_landmarker.task` (~3.7 MB) về `~/.cache/vsr_vn/`. Có thể đặt biến môi trường `VSR_FACE_LANDMARKER_MODEL` để trỏ tới file model offline.
 - **Bắt buộc cài thêm `ffmpeg`** để `yt-dlp` tải và ghép video YouTube ≥ 720p (nếu thiếu `ffmpeg`, script sẽ tự fallback sang luồng progressive có thể thấp hơn 720p và dùng `cv2` để cắt clip):
   ```powershell
   winget install Gyan.FFmpeg

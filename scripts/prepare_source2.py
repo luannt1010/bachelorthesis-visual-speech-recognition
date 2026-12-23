@@ -780,6 +780,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _validate_mediapipe_available() -> None:
+    try:
+        import mediapipe as mp
+    except ImportError as exc:
+        raise RuntimeError(
+            "Thiếu `mediapipe` cho --detector mediapipe. Cài bằng: python -m pip install mediapipe"
+        ) from exc
+    has_solutions = hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh")
+    has_tasks = hasattr(mp, "tasks")
+    if not (has_solutions or has_tasks):
+        raise RuntimeError(
+            "Phiên bản `mediapipe` hiện tại không có `mp.solutions.face_mesh` hoặc `mp.tasks`. "
+            "Hãy cài lại `mediapipe` hoặc truyền --detector auto / opencv."
+        )
+
+
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
     sources_path = _resolve_path_from_repo(args.sources)
@@ -793,6 +809,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
         if cv2.CascadeClassifier(str(cascade_path)).empty():
             raise RuntimeError(f"Failed to load OpenCV Haar cascade: {cascade_path}")
+
+    if args.detector == "mediapipe":
+        _validate_mediapipe_available()
 
     import torch
     from faster_whisper import WhisperModel
@@ -1000,12 +1019,19 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         vid_rows = [vid_results[seg_idx] for seg_idx in sorted(vid_results)]
         manifest_rows.extend(vid_rows)
 
-        # Lưu cache hoàn tất theo từng video để lần chạy sau bỏ qua trong < 0.1s.
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        write_json(
-            done_cache_path,
-            {"meta": done_meta, "rows": vid_rows, "rejected": dict(vid_rejected_counts)},
-        )
+        # Chỉ lưu done-cache khi không có lỗi kỹ thuật segment_error để lần sau tự chạy lại.
+        if vid_rejected_counts.get("segment_error", 0) == 0:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            write_json(
+                done_cache_path,
+                {"meta": done_meta, "rows": vid_rows, "rejected": dict(vid_rejected_counts)},
+            )
+        else:
+            print(
+                f"  [Warn] Skipping done-cache for {speaker_id} due to "
+                f"{vid_rejected_counts['segment_error']} segment_error(s).",
+                flush=True,
+            )
 
         # Lưu manifest & summary ngay sau mỗi video để an toàn nếu cần dừng giữa chừng.
         _write_progress_outputs(out_manifest, manifest_rows, speaker_sec, rejected_counts)

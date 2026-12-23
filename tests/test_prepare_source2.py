@@ -18,6 +18,7 @@ from scripts.prepare_source2 import (
     _format_manifest_path,
     _process_single_segment,
     _read_existing_roi_frames,
+    _validate_mediapipe_available,
     _video_identity,
     _write_progress_outputs,
     is_clean_vietnamese_transcript,
@@ -334,6 +335,22 @@ class TestPrepareSource2(unittest.TestCase):
             manifest.write_text(original, encoding="utf-8")
             _write_progress_outputs(manifest, [], defaultdict(float), Counter())
             self.assertEqual(manifest.read_text(encoding="utf-8"), original)
+
+    def test_validate_mediapipe_available(self):
+        with patch.dict(sys.modules, {"mediapipe": None}), self.assertRaises(RuntimeError):
+            _validate_mediapipe_available()
+
+        bare_mp = types.SimpleNamespace()
+        with patch.dict(sys.modules, {"mediapipe": bare_mp}), self.assertRaises(RuntimeError):
+            _validate_mediapipe_available()
+
+        tasks_mp = types.SimpleNamespace(tasks=object())
+        with patch.dict(sys.modules, {"mediapipe": tasks_mp}):
+            _validate_mediapipe_available()
+
+        solutions_mp = types.SimpleNamespace(solutions=types.SimpleNamespace(face_mesh=object()))
+        with patch.dict(sys.modules, {"mediapipe": solutions_mp}):
+            _validate_mediapipe_available()
 
     def test_format_manifest_path_inside_and_outside_repo(self):
         inside = REPO_ROOT / "data" / "processed" / "roi" / "sample.npy"

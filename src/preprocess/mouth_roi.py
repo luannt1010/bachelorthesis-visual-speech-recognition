@@ -24,6 +24,8 @@ import os
 import random
 import struct
 import tempfile
+import threading
+import urllib.request
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,6 +38,14 @@ DEFAULT_TARGET_FPS = 25.0
 DEFAULT_ROI_SIZE: tuple[int, int] = (96, 96)
 LOCKED_STRIP_AUDIO = True
 LOCKED_INPUT_MODALITY = "visual_only"
+
+_FACE_LANDMARKER_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
+)
+_FACE_LANDMARKER_DEFAULT_PATH = Path.home() / ".cache" / "vsr_vn" / "face_landmarker.task"
+_FACE_LANDMARKER_LOCK = threading.Lock()
+_FACE_LANDMARKER_LOCAL = threading.local()
 
 _MP_LEFT_EYE_IDXS = (33, 133)
 _MP_RIGHT_EYE_IDXS = (362, 263)
@@ -370,46 +380,114 @@ def smooth_detections(
     return smoothed
 
 
+def _ensure_face_landmarker_model() -> Path:
+    custom = os.environ.get("VSR_FACE_LANDMARKER_MODEL")
+    model_path = Path(custom).expanduser() if custom else _FACE_LANDMARKER_DEFAULT_PATH
+    with _FACE_LANDMARKER_LOCK:
+        if model_path.is_file() and model_path.stat().st_size > 0:
+            return model_path
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = model_path.with_suffix(".tmp")
+        try:
+            with urllib.request.urlopen(_FACE_LANDMARKER_MODEL_URL, timeout=60) as resp:
+                data = resp.read()
+            if not data:
+                raise RuntimeError("Downloaded face_landmarker.task is empty")
+            tmp_path.write_bytes(data)
+            tmp_path.replace(model_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    return model_path
+
+
+def _landmarks_to_mouth_detection(
+    landmarks: Sequence[Any],
+    w: int,
+    h: int,
+) -> MouthDetection:
+    le_x = float(np.mean([landmarks[i].x * w for i in _MP_LEFT_EYE_IDXS]))
+    le_y = float(np.mean([landmarks[i].y * h for i in _MP_LEFT_EYE_IDXS]))
+    re_x = float(np.mean([landmarks[i].x * w for i in _MP_RIGHT_EYE_IDXS]))
+    re_y = float(np.mean([landmarks[i].y * h for i in _MP_RIGHT_EYE_IDXS]))
+    roll_deg = math.degrees(math.atan2(re_y - le_y, re_x - le_x))
+
+    lip_xs = [landmarks[i].x * w for i in _MP_OUTER_LIP_IDXS]
+    lip_ys = [landmarks[i].y * h for i in _MP_OUTER_LIP_IDXS]
+    lip_w = max(lip_xs) - min(lip_xs)
+    lip_h = max(lip_ys) - min(lip_ys)
+    all_xs = [pt.x * w for pt in landmarks]
+    face_w = max(all_xs) - min(all_xs)
+
+    cx = 0.5 * (min(lip_xs) + max(lip_xs))
+    cy = 0.5 * (min(lip_ys) + max(lip_ys))
+    side = max(lip_w * 1.9, lip_h * 2.5, face_w * 0.45, 32.0)
+    return MouthDetection(cx=cx, cy=cy, side=side, roll_deg=roll_deg)
+
+
+def _get_thread_face_landmarker(mp: Any) -> Any:
+    landmarker = getattr(_FACE_LANDMARKER_LOCAL, "landmarker", None)
+    if landmarker is not None:
+        return landmarker
+    from mediapipe.tasks.python import BaseOptions, vision
+
+    model_path = _ensure_face_landmarker_model()
+    options = vision.FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model_path)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_faces=1,
+        min_face_detection_confidence=0.5,
+        min_face_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+    landmarker = vision.FaceLandmarker.create_from_options(options)
+    _FACE_LANDMARKER_LOCAL.landmarker = landmarker
+    return landmarker
+
+
 def _detect_with_mediapipe_batch(
     frames_rgb: np.ndarray,
 ) -> list[MouthDetection | None] | None:
     mp = _try_import_mediapipe()
-    if mp is None or not hasattr(mp, "solutions") or not hasattr(mp.solutions, "face_mesh"):
+    if mp is None:
         return None
 
     h, w = frames_rgb.shape[1:3]
-    detections: list[MouthDetection | None] = []
-    with mp.solutions.face_mesh.FaceMesh(
-        static_image_mode=False,
-        max_num_faces=1,
-        refine_landmarks=False,
-        min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
-    ) as mesh:
+    if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+        detections: list[MouthDetection | None] = []
+        with mp.solutions.face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=1,
+            refine_landmarks=False,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        ) as mesh:
+            for frame in frames_rgb:
+                res = mesh.process(frame)
+                if not res.multi_face_landmarks:
+                    detections.append(None)
+                    continue
+                detections.append(
+                    _landmarks_to_mouth_detection(res.multi_face_landmarks[0].landmark, w, h)
+                )
+        return detections
+
+    if hasattr(mp, "tasks"):
+        landmarker = _get_thread_face_landmarker(mp)
+        detections = []
         for frame in frames_rgb:
-            res = mesh.process(frame)
-            if not res.multi_face_landmarks:
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(frame, dtype=np.uint8),
+            )
+            res = landmarker.detect(mp_image)
+            if not res.face_landmarks:
                 detections.append(None)
                 continue
-            lm = res.multi_face_landmarks[0].landmark
-            le_x = float(np.mean([lm[i].x * w for i in _MP_LEFT_EYE_IDXS]))
-            le_y = float(np.mean([lm[i].y * h for i in _MP_LEFT_EYE_IDXS]))
-            re_x = float(np.mean([lm[i].x * w for i in _MP_RIGHT_EYE_IDXS]))
-            re_y = float(np.mean([lm[i].y * h for i in _MP_RIGHT_EYE_IDXS]))
-            roll_deg = math.degrees(math.atan2(re_y - le_y, re_x - le_x))
+            detections.append(_landmarks_to_mouth_detection(res.face_landmarks[0], w, h))
+        return detections
 
-            lip_xs = [lm[i].x * w for i in _MP_OUTER_LIP_IDXS]
-            lip_ys = [lm[i].y * h for i in _MP_OUTER_LIP_IDXS]
-            lip_w = max(lip_xs) - min(lip_xs)
-            lip_h = max(lip_ys) - min(lip_ys)
-            all_xs = [pt.x * w for pt in lm]
-            face_w = max(all_xs) - min(all_xs)
-
-            cx = 0.5 * (min(lip_xs) + max(lip_xs))
-            cy = 0.5 * (min(lip_ys) + max(lip_ys))
-            side = max(lip_w * 1.9, lip_h * 2.5, face_w * 0.45, 32.0)
-            detections.append(MouthDetection(cx=cx, cy=cy, side=side, roll_deg=roll_deg))
-    return detections
+    return None
 
 
 def _detect_with_opencv_haar(
