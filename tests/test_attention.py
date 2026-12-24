@@ -122,3 +122,51 @@ class TestAdditiveAttention(unittest.TestCase):
                 self.assertTrue(torch.isfinite(tensor.grad).all().item())
                 self.assertGreater(torch.count_nonzero(tensor.grad).item(), 0)
         self.assertEqual(torch.count_nonzero(enc_out.grad[~enc_mask]).item(), 0)
+
+
+class TestLocationAwareAttention(unittest.TestCase):
+    def setUp(self):
+        from src.models.decoder.attention import LocationAwareAttention
+
+        torch.manual_seed(3)
+        self.attention = LocationAwareAttention(
+            dec_dim=3, enc_dim=4, attn_dim=5, location_channels=2, location_kernel=3
+        )
+        self.hidden = torch.randn(2, 3)
+        self.enc_out = torch.randn(2, 4, 4)
+        self.enc_mask = torch.tensor([[True, True, True, True], [True, True, False, False]])
+        self.prev = torch.tensor([[0.1, 0.6, 0.2, 0.1], [0.3, 0.7, 0.0, 0.0]])
+        self.cum = torch.tensor([[1.0, 0.9, 0.1, 0.0], [1.3, 0.7, 0.0, 0.0]])
+
+    def test_matches_the_location_sensitive_formula(self):
+        att = self.attention
+        weights, context = att(self.hidden, self.enc_out, self.enc_mask, self.prev, self.cum)
+
+        location = att.location_conv(torch.stack((self.prev, self.cum), dim=1)).transpose(1, 2)
+        energy = torch.tanh(att.W_q(self.hidden)[:, None] + att.W_k(self.enc_out) + att.W_f(location))
+        scores = att.v(energy).squeeze(-1).masked_fill(~self.enc_mask, float("-inf"))
+        expected = torch.softmax(scores, dim=-1)
+
+        torch.testing.assert_close(weights, expected)
+        torch.testing.assert_close(context, (expected[..., None] * self.enc_out).sum(1))
+        torch.testing.assert_close(weights.sum(-1), torch.ones(2))
+        self.assertEqual(torch.count_nonzero(weights[~self.enc_mask]).item(), 0)
+
+    def test_previous_alignment_changes_the_weights(self):
+        weights, _ = self.attention(self.hidden, self.enc_out, self.enc_mask, self.prev, self.cum)
+        zeros = torch.zeros_like(self.prev)
+        no_history, _ = self.attention(self.hidden, self.enc_out, self.enc_mask, zeros, zeros)
+        self.assertFalse(torch.allclose(weights, no_history))
+
+    def test_precomputed_keys_give_the_same_result(self):
+        keys = self.attention.project_keys(self.enc_out)
+        direct = self.attention(self.hidden, self.enc_out, self.enc_mask, self.prev, self.cum)
+        cached = self.attention(self.hidden, self.enc_out, self.enc_mask, self.prev, self.cum, keys=keys)
+        for a, b in zip(direct, cached):
+            torch.testing.assert_close(a, b)
+
+    def test_rejects_an_even_location_kernel(self):
+        from src.models.decoder.attention import LocationAwareAttention
+
+        with self.assertRaises(ValueError):
+            LocationAwareAttention(location_kernel=4)

@@ -1,5 +1,5 @@
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -9,7 +9,6 @@ from src.models.encoder.bigru_encoder import BiGRUEncoder
 from src.models.frontend.cnn_3d_2d import Conv3D2DFrontend
 from src.models.vsr_seq2seq import VSRSeq2Seq, build_vsr_seq2seq
 from src.train.config_io import load_yaml
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAD_ID = 0
@@ -200,3 +199,75 @@ class TestVSRSeq2Seq(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBuildOptionsP2(unittest.TestCase):
+    def test_new_decoder_and_conformer_options_are_read_from_config(self):
+        from src.models.decoder.attention import (
+            AdditiveAttention,
+            LocationAwareAttention,
+        )
+
+        default = build_vsr_seq2seq(
+            small_model_config("conformer", "gru"),
+            vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID,
+        )
+        self.assertIsInstance(default.decoder.attention, LocationAwareAttention)
+        self.assertEqual(default.decoder.fc.in_features, 16 + 16)
+        self.assertAlmostEqual(default.decoder.max_len_ratio, 1.3)
+        self.assertEqual(default.encoder.blocks[0].conv_module.depthwise_conv.kernel_size, (15,))
+
+        cfg = small_model_config("conformer", "lstm")
+        cfg["frontend"]["temporal_stride"] = 2
+        cfg["encoder"]["conv_kernel_size"] = 31
+        cfg["decoder"].update(
+            attention_type="additive", concat_context=False, max_len_ratio=0.8, max_len_margin=2
+        )
+        model = build_vsr_seq2seq(
+            cfg, vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID
+        )
+        self.assertIsInstance(model.decoder.attention, AdditiveAttention)
+        self.assertEqual(model.decoder.fc.in_features, 16)
+        # max_len_ratio tính theo frame video; frontend gộp 2 frame thành 1 bước.
+        self.assertAlmostEqual(model.decoder.max_len_ratio, 1.6)
+        self.assertEqual(model.decoder.max_len_margin, 2)
+        self.assertEqual(model.encoder.blocks[0].conv_module.depthwise_conv.kernel_size, (31,))
+
+    def test_existing_configs_pin_the_architecture_they_were_trained_with(self):
+        from src.models.decoder.attention import AdditiveAttention
+
+        for name in ("b0_gru", "b0_lstm", "p2_gru", "p2_lstm", "p1_vit_conformer"):
+            with self.subTest(config=name):
+                cfg = load_yaml(REPO_ROOT / "configs" / f"{name}.yaml")
+                model = build_vsr_seq2seq(
+                    cfg["model"], vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID
+                )
+                self.assertIsInstance(model.decoder.attention, AdditiveAttention)
+                self.assertEqual(model.decoder.fc.in_features, 256)
+                self.assertIsNone(model.decoder.max_len_ratio)
+                if cfg["model"]["encoder"]["type"] == "conformer":
+                    self.assertEqual(model.encoder.blocks[0].conv_module.depthwise_conv.kernel_size, (5,))
+
+    def test_p0_and_its_baselines_differ_in_a_single_factor(self):
+        def load(name):
+            cfg = load_yaml(REPO_ROOT / "configs" / f"{name}.yaml")
+            cfg["experiment"].pop("name")
+            return cfg
+
+        p0, location, p2 = load("p0_conformer"), load("p2_gru_location"), load("p2_gru")
+        self.assertNotEqual(p0["model"].pop("encoder"), location["model"].pop("encoder"))
+        self.assertEqual(p0, location)
+        location = load("p2_gru_location")
+        self.assertNotEqual(location["model"].pop("decoder"), p2["model"].pop("decoder"))
+        self.assertEqual(location, p2)
+
+    def test_p0_config_builds_conformer_between_cnn_frontend_and_rnn_decoder(self):
+        cfg = load_yaml(REPO_ROOT / "configs" / "p0_conformer.yaml")
+        model = build_vsr_seq2seq(
+            cfg["model"], vocab_size=VOCAB_SIZE, pad_id=PAD_ID, bos_id=BOS_ID, eos_id=EOS_ID
+        )
+        self.assertIsInstance(model.frontend, Conv3D2DFrontend)
+        self.assertEqual(type(model.encoder).__name__, "ConformerEncoder")
+        self.assertIsInstance(model.decoder, RNNDecoder)
+        kernel = model.encoder.blocks[0].conv_module.depthwise_conv.kernel_size[0]
+        self.assertTrue(15 <= kernel <= 31)

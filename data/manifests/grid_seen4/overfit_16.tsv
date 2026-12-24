@@ -1,0 +1,17 @@
+id	video_path	roi_path	num_frames	duration_sec	speaker_id	transcript	split
+s1/bbbm3a	data/raw/grid/s1/bbbm3a.mpg	data/processed/roi/grid/train/s1/bbbm3a.npy	75	3.0000	s1	bin blue by m three again	train
+s1/lbwe6p	data/raw/grid/s1/lbwe6p.mpg	data/processed/roi/grid/train/s1/lbwe6p.npy	75	3.0000	s1	lay blue with e six please	train
+s1/lrwz5a	data/raw/grid/s1/lrwz5a.mpg	data/processed/roi/grid/train/s1/lrwz5a.npy	75	3.0000	s1	lay red with z five again	train
+s1/sbwu7a	data/raw/grid/s1/sbwu7a.mpg	data/processed/roi/grid/train/s1/sbwu7a.npy	75	3.0000	s1	set blue with u seven again	train
+s2/lgwg2s	data/raw/grid/s2/lgwg2s.mpg	data/processed/roi/grid/train/s2/lgwg2s.npy	75	3.0000	s2	lay green with g two soon	train
+s2/lrwsza	data/raw/grid/s2/lrwsza.mpg	data/processed/roi/grid/train/s2/lrwsza.npy	75	3.0000	s2	lay red with s zero again	train
+s2/pgbe1n	data/raw/grid/s2/pgbe1n.mpg	data/processed/roi/grid/train/s2/pgbe1n.npy	75	3.0000	s2	place green by e one now	train
+s2/srig9n	data/raw/grid/s2/srig9n.mpg	data/processed/roi/grid/train/s2/srig9n.npy	75	3.0000	s2	set red in g nine now	train
+s3/bbaz2n	data/raw/grid/s3/bbaz2n.mpg	data/processed/roi/grid/train/s3/bbaz2n.npy	75	3.0000	s3	bin blue at z two now	train
+s3/bgit2n	data/raw/grid/s3/bgit2n.mpg	data/processed/roi/grid/train/s3/bgit2n.npy	75	3.0000	s3	bin green in t two now	train
+s3/brbs8n	data/raw/grid/s3/brbs8n.mpg	data/processed/roi/grid/train/s3/brbs8n.npy	75	3.0000	s3	bin red by s eight now	train
+s3/lbid3a	data/raw/grid/s3/lbid3a.mpg	data/processed/roi/grid/train/s3/lbid3a.npy	75	3.0000	s3	lay blue in d three again	train
+s4/lgaf1n	data/raw/grid/s4/lgaf1n.mpg	data/processed/roi/grid/train/s4/lgaf1n.npy	75	3.0000	s4	lay green at f one now	train
+s4/lrby6s	data/raw/grid/s4/lrby6s.mpg	data/processed/roi/grid/train/s4/lrby6s.npy	75	3.0000	s4	lay red by y six soon	train
+s4/sgbv6s	data/raw/grid/s4/sgbv6s.mpg	data/processed/roi/grid/train/s4/sgbv6s.npy	75	3.0000	s4	set green by v six soon	train
+s4/swab6a	data/raw/grid/s4/swab6a.mpg	data/processed/roi/grid/train/s4/swab6a.npy	75	3.0000	s4	set white at b six again	train
