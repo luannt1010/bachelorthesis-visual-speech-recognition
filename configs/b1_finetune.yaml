@@ -9,9 +9,12 @@ avhubert_user_dir: av_hubert/avhubert
 fairseq_recipe: base_lrs3_30h
 run_dir: runs/b1_5h_seed42
 vocab_size: 1000
+# ROI .npy -> .avi (FFV1) ghi một lần ở đây, dùng chung cho mọi seed và manifest. null: ghi trong run dir.
+avi_cache_dir: data/cache/b1_avi
 
 train:
-  batch_size: 1
+  batch_size: 1          # null khi chỉ muốn gom batch theo max_tokens
+  max_tokens: null       # số frame video tối đa / batch (recipe gốc: 1000). Đặt thì nên để batch_size: null
   num_workers: 0
   grad_accum_steps: 4
   lr: 0.0003

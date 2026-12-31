@@ -1,0 +1,54 @@
+{
+  "dataset": "grid",
+  "protocol": "seen_speakers",
+  "speakers": [
+    "s1",
+    "s2",
+    "s3",
+    "s4"
+  ],
+  "ratios": {
+    "train": 0.9,
+    "val": 0.05,
+    "test": 0.05
+  },
+  "seed": 42,
+  "errors": {},
+  "vocab_size": 31,
+  "splits": {
+    "train": {
+      "num_samples": 3600,
+      "num_speakers": 4,
+      "total_frames": 270000,
+      "duration_sec": 10800.0,
+      "duration_hr": 3.0
+    },
+    "val": {
+      "num_samples": 200,
+      "num_speakers": 4,
+      "total_frames": 15000,
+      "duration_sec": 600.0,
+      "duration_hr": 0.1667
+    },
+    "test": {
+      "num_samples": 200,
+      "num_speakers": 4,
+      "total_frames": 15000,
+      "duration_sec": 600.0,
+      "duration_hr": 0.1667
+    },
+    "overfit_16": {
+      "num_samples": 16,
+      "num_speakers": 4,
+      "total_frames": 1200,
+      "duration_sec": 48.0,
+      "duration_hr": 0.0133
+    }
+  },
+  "files": {
+    "train": "train.tsv",
+    "val": "val.tsv",
+    "test": "test.tsv",
+    "overfit_16": "overfit_16.tsv"
+  }
+}

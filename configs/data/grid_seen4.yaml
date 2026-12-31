@@ -1,0 +1,50 @@
+# GRID 4 speaker, chia theo từng speaker ("seen"): kiểm tra hội tụ ở Gate 1 (TASK_P2: GRID seen WER <= 15%).
+# Khác grid_sanity.yaml (chia tách speaker): ở đây s1-s4 có mặt ở cả train/val/test.
+# Tạo bằng: python -m scripts.prepare_grid [--steps manifest roi --extract-roi]
+protocol: seen_speakers
+dataset: grid
+subset_name: grid_seen4
+role: convergence_check_seen_speakers
+language: en
+seed: 42
+
+speakers: [s1, s2, s3, s4]
+speaker_disjoint: false
+split_ratios: {train: 0.90, val: 0.05, test: 0.05}
+lab_vocabulary_warning: "GRID has a constrained 51-word lab grammar; never equate GRID WER with natural speech."
+
+modality:
+  input_modality: visual_only
+  strip_audio: true
+
+text_normalization:
+  unicode_normalization: NFC
+  preserve_diacritics: true
+  lowercase: true
+  wer_unit: whitespace_syllable
+
+paths:
+  raw_dir: data/raw/grid
+  roi_cache_dir: data/processed/roi/grid
+  manifest_dir: data/manifests/grid_seen4
+  train_manifest: data/manifests/grid_seen4/train.tsv
+  val_manifest: data/manifests/grid_seen4/val.tsv
+  test_manifest: data/manifests/grid_seen4/test.tsv
+  # Vocab tiếng Anh riêng của GRID: data/manifests/grid_seen4/vocab.json (prepare_grid.py tạo).
+  # Không đặt paths.vocab_path vì khóa đó dành cho vocab tiếng Việt dùng chung.
+
+preprocessing:
+  precropped_lip_roi: false
+  skip_face_detection: false
+  roi_size: [96, 96]
+  roi_height: 96
+  roi_width: 96
+  fps: 25.0
+  target_fps: 25.0
+  strip_audio: true
+  input_modality: visual_only
+  grayscale: true
+  face_detector: mediapipe
+  max_missing_face_ratio: 0.10
+  min_duration_sec: 0.5
+  max_duration_sec: 6.0
