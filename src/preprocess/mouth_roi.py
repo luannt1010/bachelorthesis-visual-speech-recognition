@@ -53,6 +53,8 @@ _MP_OUTER_LIP_IDXS = (
     61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
     291, 409, 270, 269, 267, 0, 37, 39, 40, 185,
 )
+_MP_LIP_CORNERS = (61, 291)
+_MP_INNER_LIP_PAIRS = ((13, 14), (82, 87), (312, 317))
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,7 @@ class MouthDetection:
     side: float
     roll_deg: float = 0.0
     confidence: float = 1.0
+    mar: float | None = None
 
 
 FaceDetectorFn = Callable[[np.ndarray, int], MouthDetection | None]
@@ -422,7 +425,88 @@ def _landmarks_to_mouth_detection(
     cx = 0.5 * (min(lip_xs) + max(lip_xs))
     cy = 0.5 * (min(lip_ys) + max(lip_ys))
     side = max(lip_w * 1.9, lip_h * 2.5, face_w * 0.45, 32.0)
-    return MouthDetection(cx=cx, cy=cy, side=side, roll_deg=roll_deg)
+
+    c_left, c_right = _MP_LIP_CORNERS
+    lip_width = math.hypot(
+        (landmarks[c_right].x - landmarks[c_left].x) * w,
+        (landmarks[c_right].y - landmarks[c_left].y) * h,
+    )
+    inner_gaps = [
+        math.hypot(
+            (landmarks[upper].x - landmarks[lower].x) * w,
+            (landmarks[upper].y - landmarks[lower].y) * h,
+        )
+        for upper, lower in _MP_INNER_LIP_PAIRS
+    ]
+    mar = (sum(inner_gaps) / len(inner_gaps)) / max(lip_width, 1.0)
+    return MouthDetection(cx=cx, cy=cy, side=side, roll_deg=roll_deg, mar=mar)
+
+
+def _compute_roi_quality_stats(
+    roi: np.ndarray,
+    raw_dets: Sequence[MouthDetection | None] | None = None,
+) -> dict[str, Any]:
+    """Tính các chỉ số chất lượng ROI thuần NumPy (an toàn trên CI không có cv2/mediapipe)."""
+    t_len = int(roi.shape[0])
+    roi_f = roi.astype(np.float32)
+
+    if t_len == 0:
+        min_frame_std = 0.0
+    else:
+        min_frame_std = float(roi_f.std(axis=(1, 2)).min())
+
+    if t_len < 2:
+        max_roi_diff = 0.0
+        med_roi_diff = 0.0
+        spike_ratio = 0.0
+    else:
+        diffs = np.abs(roi_f[1:] - roi_f[:-1]).mean(axis=(1, 2))
+        max_roi_diff = float(diffs.max())
+        med_roi_diff = float(np.median(diffs))
+        spike_ratio = max_roi_diff / max(med_roi_diff, 1.0)
+
+    edge_missing_face = False
+    max_box_jump_ratio = 0.0
+    mar_std: float | None = None
+    mar_p95_p05: float | None = None
+    mar_max: float | None = None
+
+    if raw_dets is not None and len(raw_dets) > 0:
+        edge_missing_face = bool(raw_dets[0] is None or raw_dets[-1] is None)
+        prev_det: MouthDetection | None = None
+        mar_values: list[float] = []
+        for det in raw_dets:
+            if det is None:
+                continue
+            if prev_det is not None:
+                denom = max(prev_det.side, 1.0)
+                center_jump = math.hypot(det.cx - prev_det.cx, det.cy - prev_det.cy) / denom
+                side_jump = abs(det.side - prev_det.side) / denom
+                max_box_jump_ratio = max(max_box_jump_ratio, center_jump, side_jump)
+            prev_det = det
+            if det.mar is not None:
+                mar_values.append(float(det.mar))
+
+        if len(mar_values) >= 2:
+            mar_arr = np.asarray(mar_values, dtype=np.float32)
+            mar_std = round(float(mar_arr.std()), 6)
+            mar_p95_p05 = round(
+                float(np.percentile(mar_arr, 95) - np.percentile(mar_arr, 5)),
+                6,
+            )
+            mar_max = round(float(mar_arr.max()), 6)
+
+    return {
+        "edge_missing_face": edge_missing_face,
+        "max_box_jump_ratio": round(float(max_box_jump_ratio), 6),
+        "max_roi_frame_diff": round(float(max_roi_diff), 4),
+        "median_roi_frame_diff": round(float(med_roi_diff), 4),
+        "roi_diff_spike_ratio": round(float(spike_ratio), 4),
+        "min_frame_std": round(float(min_frame_std), 4),
+        "mar_std": mar_std,
+        "mar_p95_p05": mar_p95_p05,
+        "mar_max": mar_max,
+    }
 
 
 def _get_thread_face_landmarker(mp: Any) -> Any:
@@ -690,11 +774,12 @@ def extract_mouth_roi_from_frames(
                 [resize_gray_frame(gray_frames[t], out_h, out_w) for t in range(len(gray_frames))],
                 axis=0,
             )
+        roi_arr = np.ascontiguousarray(roi, dtype=np.uint8)
         stats = {
             "precropped_lip_roi": True,
             "detector": "none_precropped",
             "source_frames": int(raw_frames.shape[0]),
-            "num_frames": int(roi.shape[0]),
+            "num_frames": int(roi_arr.shape[0]),
             "source_fps": float(source_fps),
             "target_fps": float(target_fps),
             "roi_size": [out_h, out_w],
@@ -703,7 +788,8 @@ def extract_mouth_roi_from_frames(
             "strip_audio": LOCKED_STRIP_AUDIO,
             "input_modality": LOCKED_INPUT_MODALITY,
         }
-        return np.ascontiguousarray(roi, dtype=np.uint8), stats
+        stats.update(_compute_roi_quality_stats(roi_arr, raw_dets=None))
+        return roi_arr, stats
 
     raw_dets, backend_used = _run_face_detectors(
         sampled_frames,
@@ -737,6 +823,7 @@ def extract_mouth_roi_from_frames(
         "strip_audio": LOCKED_STRIP_AUDIO,
         "input_modality": LOCKED_INPUT_MODALITY,
     }
+    stats.update(_compute_roi_quality_stats(roi, raw_dets=raw_dets))
     return roi, stats
 
 

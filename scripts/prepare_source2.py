@@ -22,12 +22,14 @@ import argparse
 import csv
 import hashlib
 import json
+import random
 import re
 import shutil
 import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.build_manifest import (
+    _is_valid_vietnamese_syllable,
+    is_clean_vietnamese_transcript as _build_manifest_clean_vi,
+)
 from src.data.sources import (
     MANIFEST_COLUMNS,
     safe_filename_component,
@@ -51,10 +57,18 @@ from src.preprocess.mouth_roi import (
 )
 from src.utils.io import write_json
 
+_PIPELINE_VERSION = 2
 _VI_ALLOWED_CHARS = frozenset(
     " abcdeghiklmnopqrstuvxy"
     "àáâãèéêìíòóôõùúýăđĩũơư"
     "ạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
+)
+_SPLIT_PUNCT_CHARS = (",", ".", "?", "!", ";", ":")
+_WHISPER_HALLUCINATION_RE = re.compile(
+    r"(ghiền\s+mì\s+gõ|mì\s+gõ|lalaschool|la\s+la\s+school|"
+    r"video\s+hấp\s+dẫn|đăng\s+k[íy]\s+cho\s+kênh|bỏ\s+lỡ\s+những\s+video|"
+    r"hãy\s+subscribe|cảm\s+ơn\s+các\s+bạn\s+đã\s+theo\s+dõi)",
+    re.IGNORECASE,
 )
 _YTDLP_INTERMEDIATE_RE = re.compile(r"\.f\d+\.[^.]+$", re.IGNORECASE)
 
@@ -94,13 +108,231 @@ def _video_identity(video_path: Path, url_or_path: str) -> str:
 
 
 def is_clean_vietnamese_transcript(text: str, *, min_words: int = 2) -> bool:
-    """Kiểm tra transcript thuần tiếng Việt NFC (chỉ chứa ký tự thuộc vocab và khoảng trắng)."""
+    """Kiểm tra transcript thuần tiếng Việt NFC (chỉ ký tự vocab và hợp lệ âm vị tiếng Việt)."""
     if not text:
         return False
     if not all(ch in _VI_ALLOWED_CHARS for ch in text):
         return False
     words = text.split()
-    return len(words) >= min_words
+    if len(words) < min_words:
+        return False
+    return _build_manifest_clean_vi(text)
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """Phát hiện ảo giác phổ biến của Whisper tiếng Việt từ intro/outro YouTube."""
+    return bool(text and _WHISPER_HALLUCINATION_RE.search(text))
+
+
+def _is_clean_vietnamese_word(raw_word: str) -> bool:
+    """Kiểm tra một từ/token đơn lẻ từ Whisper có thuần tiếng Việt hợp lệ âm vị hay không."""
+    norm = normalize_text(raw_word, lowercase=True, strip_punctuation=True)
+    if not norm:
+        return False
+    tokens = norm.split()
+    if not tokens:
+        return False
+    for tok in tokens:
+        if not all(ch in _VI_ALLOWED_CHARS for ch in tok):
+            return False
+        if not _is_valid_vietnamese_syllable(tok):
+            return False
+    return True
+
+
+def _normalize_word_entry(item: Any) -> dict[str, Any] | None:
+    if isinstance(item, dict):
+        raw_word = item.get("word")
+        start = item.get("start")
+        end = item.get("end")
+        prob = item.get("probability")
+    else:
+        raw_word = getattr(item, "word", None)
+        start = getattr(item, "start", None)
+        end = getattr(item, "end", None)
+        prob = getattr(item, "probability", None)
+    if raw_word is None or start is None or end is None:
+        return None
+    word = str(raw_word).strip()
+    if not word:
+        return None
+    try:
+        s_val = float(start)
+        e_val = float(end)
+    except (TypeError, ValueError):
+        return None
+    if e_val < s_val:
+        e_val = s_val
+    entry: dict[str, Any] = {"start": s_val, "end": e_val, "word": word}
+    if prob is not None:
+        try:
+            entry["probability"] = float(prob)
+        except (TypeError, ValueError):
+            pass
+    return entry
+
+
+def _recursive_split_word_chunk(
+    chunk: list[dict[str, Any]],
+    *,
+    min_duration: float,
+    max_duration: float,
+) -> list[list[dict[str, Any]]]:
+    if len(chunk) <= 1:
+        return [chunk]
+    t0 = chunk[0]["start"]
+    t1 = chunk[-1]["end"]
+    dur = t1 - t0
+    if dur <= max_duration:
+        return [chunk]
+
+    mid = t0 + 0.5 * dur
+    best_idx = -1
+    best_score = -1e9
+    for idx in range(1, len(chunk)):
+        left_dur = chunk[idx - 1]["end"] - t0
+        right_dur = t1 - chunk[idx]["start"]
+        gap = max(0.0, chunk[idx]["start"] - chunk[idx - 1]["end"])
+        prev_word = chunk[idx - 1]["word"].rstrip()
+        punct_bonus = 0.35 if prev_word.endswith(_SPLIT_PUNCT_CHARS) else 0.0
+        split_time = 0.5 * (chunk[idx - 1]["end"] + chunk[idx]["start"])
+        balance_penalty = abs(split_time - mid) / max(dur, 1e-6)
+        min_penalty = 0.0
+        if left_dur < min_duration:
+            min_penalty += 1.0
+        if right_dur < min_duration:
+            min_penalty += 1.0
+        score = gap + punct_bonus - 0.5 * balance_penalty - min_penalty
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_idx <= 0 or best_idx >= len(chunk):
+        best_idx = len(chunk) // 2
+    left = _recursive_split_word_chunk(
+        chunk[:best_idx], min_duration=min_duration, max_duration=max_duration
+    )
+    right = _recursive_split_word_chunk(
+        chunk[best_idx:], min_duration=min_duration, max_duration=max_duration
+    )
+    return left + right
+
+
+def split_whisper_words_to_segments(
+    words: Sequence[Any],
+    *,
+    min_duration: float = 0.6,
+    max_duration: float = 8.0,
+    max_internal_pause: float = 0.25,
+    target_chunk_sec: float = 3.0,
+    punct_min_duration: float = 0.9,
+    drop_non_vi_words: bool = False,
+    pad_sec: float = 0.04,
+    video_duration: float | None = None,
+) -> list[dict[str, Any]]:
+    """Tách danh sách từ có timestamp thực của Whisper thành các cụm ngắn không bị tròn giây."""
+    cleaned: list[dict[str, Any]] = []
+    for item in words:
+        entry = _normalize_word_entry(item)
+        if entry is not None:
+            cleaned.append(entry)
+    if not cleaned:
+        return []
+
+    # Step A: Optionally drop non-Vietnamese tokens as split barriers so clean spans survive.
+    vi_spans: list[list[dict[str, Any]]] = []
+    if drop_non_vi_words:
+        cur: list[dict[str, Any]] = []
+        for word in cleaned:
+            if _is_clean_vietnamese_word(word["word"]):
+                cur.append(word)
+            else:
+                if cur:
+                    vi_spans.append(cur)
+                    cur = []
+        if cur:
+            vi_spans.append(cur)
+    else:
+        vi_spans = [cleaned]
+
+    # Step B: Split each span on short pauses or punctuation once accumulated duration >= punct_min_duration.
+    pause_chunks: list[list[dict[str, Any]]] = []
+    for span in vi_spans:
+        cur = [span[0]]
+        for word in span[1:]:
+            prev = cur[-1]
+            pause = word["start"] - prev["end"]
+            cur_dur = prev["end"] - cur[0]["start"]
+            ends_punct = prev["word"].rstrip().endswith(_SPLIT_PUNCT_CHARS)
+            if pause >= max_internal_pause or (ends_punct and cur_dur >= punct_min_duration):
+                pause_chunks.append(cur)
+                cur = [word]
+            else:
+                cur.append(word)
+        if cur:
+            pause_chunks.append(cur)
+
+    # Step C: Recursively split chunks exceeding min(max_duration, target_chunk_sec) at best internal gap.
+    cap_dur = min(max_duration, target_chunk_sec) if target_chunk_sec > 0 else max_duration
+    final_chunks: list[list[dict[str, Any]]] = []
+    for chunk in pause_chunks:
+        final_chunks.extend(
+            _recursive_split_word_chunk(
+                chunk, min_duration=min_duration, max_duration=cap_dur
+            )
+        )
+
+    out: list[dict[str, Any]] = []
+    for chunk in final_chunks:
+        raw_text = " ".join(w["word"] for w in chunk)
+        norm_text = normalize_text(raw_text, lowercase=True, strip_punctuation=True)
+        start = max(0.0, float(chunk[0]["start"]) - pad_sec)
+        end = float(chunk[-1]["end"]) + pad_sec
+        if video_duration is not None and video_duration > 0:
+            end = min(end, float(video_duration))
+        if end < start:
+            end = start
+        out.append(
+            {
+                "start": start,
+                "end": end,
+                "raw_start": float(chunk[0]["start"]),
+                "raw_end": float(chunk[-1]["end"]),
+                "text": norm_text,
+            }
+        )
+
+    for idx in range(1, len(out)):
+        prev = out[idx - 1]
+        curr = out[idx]
+        if prev["end"] > curr["start"]:
+            mid = 0.5 * (prev["raw_end"] + curr["raw_start"])
+            prev["end"] = max(prev["start"], mid)
+            curr["start"] = min(curr["end"], mid)
+
+    for item in out:
+        item["duration"] = max(0.0, item["end"] - item["start"])
+        item.pop("raw_start", None)
+        item.pop("raw_end", None)
+    return out
+
+
+def has_scene_cut(
+    frame_diffs: Sequence[float],
+    *,
+    spike_abs: float = 18.0,
+    spike_ratio: float = 4.0,
+    hard_abs: float = 28.0,
+) -> bool:
+    """Phát hiện đổi cảnh đột ngột từ chuỗi MAE giữa các frame liên tiếp."""
+    if not frame_diffs:
+        return False
+    arr = np.asarray(frame_diffs, dtype=np.float32)
+    max_diff = float(arr.max())
+    if max_diff > hard_abs:
+        return True
+    med_diff = float(np.median(arr))
+    return bool(max_diff > spike_abs and (max_diff / max(med_diff, 1.0)) > spike_ratio)
 
 
 def read_sources_csv(csv_path: Path) -> list[dict[str, str]]:
@@ -307,8 +539,11 @@ def _check_clip_single_frontal_face(
     sample_stride: int = 5,
     max_detect_width: int = 480,
     max_center_jump_ratio: float = 0.25,
+    scene_cut_spike_abs: float = 18.0,
+    scene_cut_spike_ratio: float = 4.0,
+    scene_cut_hard_abs: float = 28.0,
 ) -> tuple[bool, str]:
-    """Quét nhanh clip trên khung hình thu nhỏ (<= 480px) để loại cảnh 2+ người và cảnh cắt góc."""
+    """Quét nhanh đổi cảnh (160x90 mỗi frame) và đơn người chính diện (<= 480px)."""
     import cv2
 
     cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
@@ -327,16 +562,26 @@ def _check_clip_single_frontal_face(
     det_h = max(1, round(orig_h * scale))
 
     frame_boxes: list[list[tuple[int, int, int, int]]] = []
+    scene_diffs: list[float] = []
+    prev_small_gray: np.ndarray | None = None
     idx = 0
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
+            small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+            small_gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if prev_small_gray is not None:
+                scene_diffs.append(float(np.abs(small_gray - prev_small_gray).mean()))
+            prev_small_gray = small_gray
+
             if idx % max(1, sample_stride) == 0:
                 if scale < 1.0:
-                    frame = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    det_frame = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                else:
+                    det_frame = frame
+                gray = cv2.cvtColor(det_frame, cv2.COLOR_BGR2GRAY)
                 min_side = max(24, min(det_w, det_h) // 10)
                 detected = classifier.detectMultiScale(
                     gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_side, min_side)
@@ -346,6 +591,14 @@ def _check_clip_single_frontal_face(
             idx += 1
     finally:
         cap.release()
+
+    if has_scene_cut(
+        scene_diffs,
+        spike_abs=scene_cut_spike_abs,
+        spike_ratio=scene_cut_spike_ratio,
+        hard_abs=scene_cut_hard_abs,
+    ):
+        return False, "scene_cut"
 
     return is_single_continuous_face_sequence(
         frame_boxes,
@@ -500,17 +753,41 @@ def _transcribe_segments_cached(
     min_avg_logprob: float,
     max_no_speech_prob: float,
     filter_non_vi: bool,
+    max_no_speech_prob_confident: float = 0.85,
+    confident_logprob: float = -0.25,
+    filter_hallucinations: bool = True,
+    min_wps: float = 1.5,
+    max_wps: float = 6.5,
+    max_internal_pause: float = 0.25,
+    target_chunk_sec: float = 3.0,
+    word_timestamps: bool = True,
+    condition_on_previous_text: bool = False,
+    batch_size: int = 8,
     video_identity: str | None = None,
 ) -> tuple[list[dict[str, Any]], Counter[str]]:
+    vid_id = video_identity or str(video_path.resolve())
     cache_meta = {
-        "video": video_identity or str(video_path.resolve()),
+        "cache_version": _PIPELINE_VERSION,
+        "video": vid_id,
         "whisper_model": whisper_model_name,
         "beam_size": beam_size,
+        "batch_size": batch_size,
+        "temperature": 0.0,
         "min_duration": min_duration,
         "max_duration": max_duration,
         "min_avg_logprob": min_avg_logprob,
         "max_no_speech_prob": max_no_speech_prob,
+        "max_no_speech_prob_confident": max_no_speech_prob_confident,
+        "confident_logprob": confident_logprob,
+        "filter_hallucinations": filter_hallucinations,
         "filter_non_vi": filter_non_vi,
+        "drop_non_vi_words": filter_non_vi,
+        "word_timestamps": word_timestamps,
+        "condition_on_previous_text": condition_on_previous_text,
+        "min_wps": min_wps,
+        "max_wps": max_wps,
+        "max_internal_pause": max_internal_pause,
+        "target_chunk_sec": target_chunk_sec,
     }
     if cache_path.is_file():
         try:
@@ -521,49 +798,153 @@ def _transcribe_segments_cached(
         except (OSError, ValueError, KeyError):
             pass
 
-    t0 = time.perf_counter()
-    audio_16k = _decode_audio_16k(video_path)
-    segments_iter, _ = whisper_model.transcribe(
-        audio_16k,
-        language="vi",
-        beam_size=beam_size,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 400},
-    )
+    raw_cache_path = cache_path.with_name(f"{cache_path.stem.removesuffix('_segments')}_raw_words.json")
+    raw_meta = {
+        "video": vid_id,
+        "whisper_model": whisper_model_name,
+        "beam_size": beam_size,
+        "batch_size": batch_size,
+        "temperature": 0.0,
+        "word_timestamps": word_timestamps,
+        "condition_on_previous_text": condition_on_previous_text,
+    }
+    raw_segments: list[dict[str, Any]] | None = None
+    video_duration: float | None = None
+    if raw_cache_path.is_file():
+        try:
+            cached_raw = json.loads(raw_cache_path.read_text(encoding="utf-8"))
+            if cached_raw.get("meta") == raw_meta and isinstance(cached_raw.get("segments"), list):
+                raw_segments = cached_raw["segments"]
+                vd = cached_raw.get("video_duration")
+                video_duration = float(vd) if vd is not None else None
+                print(f"  [RawCache] Loaded {len(raw_segments)} raw Whisper segments from {raw_cache_path.name}", flush=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            raw_segments = None
+
+    if raw_segments is None:
+        t0 = time.perf_counter()
+        audio_16k = _decode_audio_16k(video_path)
+        video_duration = float(len(audio_16k)) / 16000.0 if len(audio_16k) > 0 else None
+        is_batched = hasattr(whisper_model, "forward")
+        if is_batched:
+            segments_iter, _ = whisper_model.transcribe(
+                audio_16k,
+                language="vi",
+                beam_size=beam_size,
+                batch_size=batch_size,
+                temperature=0.0,
+                without_timestamps=True,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 400},
+                word_timestamps=word_timestamps,
+            )
+        else:
+            segments_iter, _ = whisper_model.transcribe(
+                audio_16k,
+                language="vi",
+                beam_size=beam_size,
+                temperature=0.0,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 400},
+                word_timestamps=word_timestamps,
+                condition_on_previous_text=condition_on_previous_text,
+            )
+
+        raw_segments = []
+        for seg in segments_iter:
+            if len(raw_segments) > 0 and len(raw_segments) % 200 == 0:
+                print(f"  [ASR] Transcribed {len(raw_segments)} raw segments ({time.perf_counter() - t0:.0f}s)...", flush=True)
+            seg_words = getattr(seg, "words", None) if word_timestamps else None
+            word_dicts: list[dict[str, Any]] = []
+            if seg_words:
+                for w in seg_words:
+                    norm_w = _normalize_word_entry(w)
+                    if norm_w is not None:
+                        word_dicts.append(norm_w)
+            raw_segments.append(
+                {
+                    "start": round(float(seg.start), 3),
+                    "end": round(float(seg.end), 3),
+                    "text": str(seg.text),
+                    "avg_logprob": round(float(seg.avg_logprob), 4),
+                    "no_speech_prob": round(float(seg.no_speech_prob), 4),
+                    "words": word_dicts,
+                }
+            )
+        raw_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(
+            raw_cache_path,
+            {"meta": raw_meta, "video_duration": video_duration, "segments": raw_segments},
+        )
+        print(f"  [ASR] Saved {len(raw_segments)} raw segments to {raw_cache_path.name} ({time.perf_counter() - t0:.0f}s)", flush=True)
+
     accepted: list[dict[str, Any]] = []
     rejected: Counter[str] = Counter()
 
-    raw_count = 0
-    for seg in segments_iter:
-        raw_count += 1
-        if raw_count % 200 == 0:
-            print(
-                f"  [ASR] Scanned {raw_count} segments ({len(accepted)} kept, {time.perf_counter() - t0:.0f}s)...",
-                flush=True,
+    for seg in raw_segments:
+        if filter_hallucinations and is_whisper_hallucination(seg.get("text", "")):
+            rejected["hallucination"] += 1
+            continue
+        seg_avg_lp = float(seg["avg_logprob"])
+        seg_no_speech = float(seg["no_speech_prob"])
+        seg_words = seg.get("words") if word_timestamps else None
+        if seg_words:
+            candidates = split_whisper_words_to_segments(
+                seg_words,
+                min_duration=min_duration,
+                max_duration=max_duration,
+                max_internal_pause=max_internal_pause,
+                target_chunk_sec=target_chunk_sec,
+                drop_non_vi_words=filter_non_vi,
+                video_duration=video_duration,
             )
-        dur = float(seg.end - seg.start)
-        if dur < min_duration or dur > max_duration:
-            rejected["duration_out_of_bounds"] += 1
-            continue
-        if float(seg.avg_logprob) < min_avg_logprob or float(seg.no_speech_prob) > max_no_speech_prob:
-            rejected["low_confidence"] += 1
-            continue
-        text = normalize_text(seg.text, lowercase=True, strip_punctuation=True)
-        if not text:
-            rejected["empty_transcript"] += 1
-            continue
-        if filter_non_vi and not is_clean_vietnamese_transcript(text):
-            rejected["non_vietnamese"] += 1
-            continue
-        accepted.append(
-            {
-                "start": float(seg.start),
-                "end": float(seg.end),
-                "duration": dur,
-                "transcript": text,
-                "avg_logprob": float(seg.avg_logprob),
-            }
-        )
+        else:
+            candidates = [
+                {
+                    "start": float(seg["start"]),
+                    "end": float(seg["end"]),
+                    "duration": float(seg["end"] - seg["start"]),
+                    "text": normalize_text(seg["text"], lowercase=True, strip_punctuation=True),
+                }
+            ]
+
+        for cand in candidates:
+            dur = float(cand["duration"])
+            if dur < min_duration or dur > max_duration:
+                rejected["duration_out_of_bounds"] += 1
+                continue
+            is_low_conf = (
+                seg_avg_lp < min_avg_logprob
+                or seg_no_speech > max_no_speech_prob_confident
+                or (seg_no_speech > max_no_speech_prob and seg_avg_lp < confident_logprob)
+            )
+            if is_low_conf:
+                rejected["low_confidence"] += 1
+                continue
+            text = cand["text"]
+            if not text:
+                rejected["empty_transcript"] += 1
+                continue
+            if filter_hallucinations and is_whisper_hallucination(text):
+                rejected["hallucination"] += 1
+                continue
+            if filter_non_vi and not is_clean_vietnamese_transcript(text):
+                rejected["non_vietnamese"] += 1
+                continue
+            wps = len(text.split()) / max(dur, 1e-6)
+            if wps < min_wps or wps > max_wps:
+                rejected["speech_rate_out_of_bounds"] += 1
+                continue
+            accepted.append(
+                {
+                    "start": round(float(cand["start"]), 3),
+                    "end": round(float(cand["end"]), 3),
+                    "duration": round(dur, 3),
+                    "transcript": text,
+                    "avg_logprob": round(seg_avg_lp, 4),
+                    "wps": round(wps, 3),
+                }
+            )
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(cache_path, {"meta": cache_meta, "segments": accepted, "rejected": dict(rejected)})
@@ -582,9 +963,17 @@ def _process_single_segment(
     max_face_jump: float,
     max_missing_face_ratio: float,
     detector: str = "mediapipe",
+    max_mouth_box_jump: float = 0.22,
+    max_roi_diff: float = 22.0,
+    max_roi_diff_ratio: float = 3.5,
+    hard_roi_diff: float = 32.0,
+    min_frame_std: float = 12.0,
+    min_mar_std: float = 0.022,
+    min_mar_range: float = 0.06,
     resume: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     seg_meta = {
+        "pipeline_version": _PIPELINE_VERSION,
         "start": round(float(seg["start"]), 3),
         "end": round(float(seg["end"]), 3),
         "transcript": seg["transcript"],
@@ -592,6 +981,13 @@ def _process_single_segment(
         "max_face_jump": float(max_face_jump),
         "max_missing_face_ratio": float(max_missing_face_ratio),
         "detector": detector,
+        "max_mouth_box_jump": float(max_mouth_box_jump),
+        "max_roi_diff": float(max_roi_diff),
+        "max_roi_diff_ratio": float(max_roi_diff_ratio),
+        "hard_roi_diff": float(hard_roi_diff),
+        "min_frame_std": float(min_frame_std),
+        "min_mar_std": float(min_mar_std),
+        "min_mar_range": float(min_mar_range),
     }
     meta_path = roi_path.with_suffix(".json")
 
@@ -620,16 +1016,19 @@ def _process_single_segment(
                 None,
             )
 
+    def _reject(reason: str) -> tuple[None, str]:
+        clip_path.unlink(missing_ok=True)
+        roi_path.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
+        return None, reason
+
     _cut_clip(video_path, clip_path, seg["start"], seg["end"])
     if not allow_multi_face:
         ok_face, reason = _check_clip_single_frontal_face(
             clip_path, max_center_jump_ratio=max_face_jump
         )
         if not ok_face:
-            clip_path.unlink(missing_ok=True)
-            roi_path.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-            return None, reason
+            return _reject(reason)
 
     roi, meta = extract_mouth_roi_from_video(
         clip_path,
@@ -638,12 +1037,31 @@ def _process_single_segment(
         precropped_lip_roi=False,
         detector=detector,
     )
+    if meta.get("edge_missing_face", False):
+        return _reject("edge_missing_face")
+
     missing_ratio = float(meta.get("missing_face_ratio", 1.0))
     if missing_ratio >= max_missing_face_ratio or roi.shape[0] <= 0:
-        clip_path.unlink(missing_ok=True)
-        roi_path.unlink(missing_ok=True)
-        meta_path.unlink(missing_ok=True)
-        return None, "high_missing_face_ratio"
+        return _reject("high_missing_face_ratio")
+
+    if float(meta.get("min_frame_std", 255.0)) < min_frame_std:
+        return _reject("flat_or_blank_frame")
+
+    max_box_jump = float(meta.get("max_box_jump_ratio", 0.0))
+    max_r_diff = float(meta.get("max_roi_frame_diff", 0.0))
+    r_spike = float(meta.get("roi_diff_spike_ratio", 0.0))
+    if (
+        max_box_jump > max_mouth_box_jump
+        or max_r_diff > hard_roi_diff
+        or (max_r_diff > max_roi_diff and r_spike > max_roi_diff_ratio)
+    ):
+        return _reject("roi_jump_or_slip")
+
+    mar_std = meta.get("mar_std")
+    if mar_std is not None and min_mar_std > 0:
+        mar_range = float(meta.get("mar_p95_p05") or 0.0)
+        if float(mar_std) < min_mar_std or mar_range < min_mar_range:
+            return _reject("closed_or_static_mouth")
 
     _save_npy_atomic(roi_path, roi)
     write_json(meta_path, seg_meta)
@@ -686,16 +1104,129 @@ def _write_progress_outputs(
             flush=True,
         )
     total_hours = sum(speaker_sec.values()) / 3600.0
+    n_clips = len(manifest_rows)
+    if n_clips > 0:
+        m25_ratio = sum(1 for r in manifest_rows if int(r["num_frames"]) % 25 == 0) / n_clips
+        mean_dur = sum(float(r["duration_sec"]) for r in manifest_rows) / n_clips
+        mean_wps = sum(
+            len(str(r["transcript"]).split()) / max(float(r["duration_sec"]), 1e-6)
+            for r in manifest_rows
+        ) / n_clips
+    else:
+        m25_ratio = 0.0
+        mean_dur = 0.0
+        mean_wps = 0.0
     summary = {
-        "total_clips": len(manifest_rows),
+        "pipeline_version": _PIPELINE_VERSION,
+        "total_clips": n_clips,
         "total_hours": round(total_hours, 4),
         "target_hours_met": total_hours >= 4.0,
+        "multiple_of_25_frames_ratio": round(m25_ratio, 4),
+        "mean_duration_sec": round(mean_dur, 3),
+        "mean_wps": round(mean_wps, 3),
         "speakers": {k: round(v / 3600.0, 4) for k, v in sorted(speaker_sec.items())},
         "rejected": dict(rejected_counts),
         "manifest": str(out_manifest),
     }
     write_json(out_manifest.with_name(f"{out_manifest.stem}_summary.json"), summary)
     return summary
+
+
+def _export_audio_qa_clips(
+    manifest_rows: Sequence[dict[str, Any]],
+    source_videos_by_id: dict[str, Path],
+    out_dir: Path,
+    *,
+    num_clips: int,
+    seed: int = 42,
+) -> Path | None:
+    """Cắt N clip mẫu GIỮ ÂM THANH từ video gốc để nghe kiểm chứng thủ công (không đưa vào train)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if num_clips <= 0 or not manifest_rows or ffmpeg_bin is None:
+        return None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob("*.mp4"):
+        stale.unlink(missing_ok=True)
+
+    by_spk: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in manifest_rows:
+        if row["id"] in source_videos_by_id:
+            by_spk[row["speaker_id"]].append(row)
+    if not by_spk:
+        return None
+
+    rng = random.Random(seed)
+    speakers = sorted(by_spk.keys())
+    for spk in speakers:
+        rng.shuffle(by_spk[spk])
+
+    selected: list[dict[str, Any]] = []
+    round_idx = 0
+    while len(selected) < num_clips:
+        added_any = False
+        for spk in speakers:
+            bucket = by_spk[spk]
+            if round_idx < len(bucket):
+                selected.append(bucket[round_idx])
+                added_any = True
+                if len(selected) >= num_clips:
+                    break
+        if not added_any:
+            break
+        round_idx += 1
+
+    qa_tsv = out_dir / "audio_qa_manifest.tsv"
+    qa_fields = ["id", "speaker_id", "qa_video", "start_sec", "end_sec", "duration_sec", "transcript"]
+    qa_rows: list[dict[str, Any]] = []
+    for row in selected:
+        src_video = source_videos_by_id[row["id"]]
+        meta_path = _resolve_manifest_path(row["roi_path"]).with_suffix(".json")
+        if not meta_path.is_file():
+            continue
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        start_sec = float(meta["start"])
+        end_sec = float(meta["end"])
+        duration = max(0.0, end_sec - start_sec)
+        dst = out_dir / f"{row['id']}.mp4"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-i",
+            str(src_video),
+            "-t",
+            f"{duration:.3f}",
+            "-vf",
+            "scale=-2:'min(480,ih)'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            str(dst),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        qa_rows.append(
+            {
+                "id": row["id"],
+                "speaker_id": row["speaker_id"],
+                "qa_video": _format_manifest_path(dst),
+                "start_sec": round(start_sec, 3),
+                "end_sec": round(end_sec, 3),
+                "duration_sec": row["duration_sec"],
+                "transcript": row["transcript"],
+            }
+        )
+
+    write_manifest_tsv_rows(qa_tsv, qa_fields, qa_rows)
+    print(f"[Source2] Exported {len(qa_rows)} audio QA clips to {out_dir}", flush=True)
+    return qa_tsv
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -732,7 +1263,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="large-v3",
         help="faster-whisper model name/path (e.g. large-v3, medium).",
     )
-    parser.add_argument("--beam-size", type=int, default=2, help="Whisper beam size (default: 2 for speed).")
+    parser.add_argument(
+        "--beam-size",
+        type=int,
+        default=5,
+        help="Whisper beam size (default: 5 for accurate Vietnamese ASR & timestamps).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=8,
+        help="BatchedInferencePipeline batch size for faster GPU ASR (<=1 disables batching).",
+    )
     parser.add_argument("--workers", type=int, default=4, help="Parallel CPU workers for cutting & ROI extraction.")
     parser.add_argument(
         "--target-hours",
@@ -744,14 +1286,68 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-height", type=int, default=720)
     parser.add_argument("--min-duration", type=float, default=0.6)
     parser.add_argument("--max-duration", type=float, default=8.0)
-    parser.add_argument("--min-avg-logprob", type=float, default=-0.6)
+    parser.add_argument("--min-avg-logprob", type=float, default=-0.4)
     parser.add_argument("--max-no-speech-prob", type=float, default=0.4)
+    parser.add_argument(
+        "--max-no-speech-prob-confident",
+        type=float,
+        default=0.85,
+        help="Allow archival speech with avg_logprob >= --confident-logprob up to this no_speech_prob.",
+    )
+    parser.add_argument(
+        "--confident-logprob",
+        type=float,
+        default=-0.25,
+        help="avg_logprob threshold qualifying a segment as confident speech despite moderate no_speech_prob.",
+    )
+    parser.add_argument("--min-wps", type=float, default=1.5, help="Min words/second for ASR sanity filter.")
+    parser.add_argument("--max-wps", type=float, default=6.5, help="Max words/second for ASR sanity filter.")
+    parser.add_argument(
+        "--max-internal-pause",
+        type=float,
+        default=0.25,
+        help="Split Whisper word chunks on pauses >= this duration (seconds).",
+    )
+    parser.add_argument(
+        "--target-chunk-sec",
+        type=float,
+        default=3.0,
+        help="Target max duration for short-phrase splitting (improves single-shot yield on podcasts).",
+    )
     parser.add_argument("--max-missing-face-ratio", type=float, default=0.05)
     parser.add_argument(
         "--max-face-jump",
         type=float,
         default=0.25,
         help="Max normalized face-center jump between sampled frames (rejects camera cuts).",
+    )
+    parser.add_argument(
+        "--max-mouth-box-jump",
+        type=float,
+        default=0.22,
+        help="Max normalized frame-to-frame mouth box jump ratio from MediaPipe.",
+    )
+    parser.add_argument("--max-roi-diff", type=float, default=22.0)
+    parser.add_argument("--max-roi-diff-ratio", type=float, default=3.5)
+    parser.add_argument("--hard-roi-diff", type=float, default=32.0)
+    parser.add_argument("--min-frame-std", type=float, default=12.0)
+    parser.add_argument(
+        "--min-mar-std",
+        type=float,
+        default=0.022,
+        help="Min MAR std over valid MediaPipe frames (rejects closed/static listener clips).",
+    )
+    parser.add_argument(
+        "--min-mar-range",
+        type=float,
+        default=0.06,
+        help="Min MAR (p95 - p5) over valid MediaPipe frames.",
+    )
+    parser.add_argument(
+        "--export-audio-qa",
+        type=int,
+        default=0,
+        help="Export N stratified random clips WITH audio for manual spot-check (0 = disabled).",
     )
     parser.add_argument(
         "--allow-multi-face",
@@ -814,16 +1410,21 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         _validate_mediapipe_available()
 
     import torch
-    from faster_whisper import WhisperModel
+    from faster_whisper import BatchedInferencePipeline, WhisperModel
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_type = "float16" if device == "cuda" else "int8"
     print(
         f"[Source2] Loading faster-whisper ({args.whisper_model}) on {device} ({compute_type}) "
-        f"| workers={args.workers} | target_hours={args.target_hours}",
+        f"| batch_size={args.batch_size} | workers={args.workers} | target_hours={args.target_hours}",
         flush=True,
     )
-    whisper_model = WhisperModel(args.whisper_model, device=device, compute_type=compute_type)
+    base_whisper_model = WhisperModel(args.whisper_model, device=device, compute_type=compute_type)
+    whisper_model: Any = (
+        BatchedInferencePipeline(model=base_whisper_model)
+        if args.batch_size > 1
+        else base_whisper_model
+    )
 
     raw_dir = _resolve_path_from_repo(args.raw_dir)
     raw_videos_dir = raw_dir / "videos"
@@ -833,6 +1434,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     out_manifest = _resolve_path_from_repo(args.out_manifest)
 
     manifest_rows: list[dict[str, Any]] = []
+    source_videos_by_id: dict[str, Path] = {}
     rejected_counts: Counter[str] = Counter()
     speaker_sec: defaultdict[str, float] = defaultdict(float)
     resume = not args.no_resume
@@ -857,20 +1459,40 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
         done_cache_path = cache_dir / f"{cache_key}_done.json"
         done_meta = {
+            "pipeline_version": _PIPELINE_VERSION,
             "speaker_id": speaker_id,
             "url_or_path": canonical_ref,
             "whisper_model": args.whisper_model,
             "beam_size": args.beam_size,
+            "batch_size": args.batch_size,
+            "temperature": 0.0,
             "min_height": args.min_height,
             "min_duration": args.min_duration,
             "max_duration": args.max_duration,
             "min_avg_logprob": args.min_avg_logprob,
             "max_no_speech_prob": args.max_no_speech_prob,
+            "max_no_speech_prob_confident": args.max_no_speech_prob_confident,
+            "confident_logprob": args.confident_logprob,
+            "filter_hallucinations": True,
+            "min_wps": args.min_wps,
+            "max_wps": args.max_wps,
+            "max_internal_pause": args.max_internal_pause,
+            "target_chunk_sec": args.target_chunk_sec,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
             "filter_non_vi": not args.no_filter_non_vi,
+            "drop_non_vi_words": not args.no_filter_non_vi,
             "allow_multi_face": args.allow_multi_face,
             "max_face_jump": args.max_face_jump,
             "max_missing_face_ratio": args.max_missing_face_ratio,
             "detector": args.detector,
+            "max_mouth_box_jump": args.max_mouth_box_jump,
+            "max_roi_diff": args.max_roi_diff,
+            "max_roi_diff_ratio": args.max_roi_diff_ratio,
+            "hard_roi_diff": args.hard_roi_diff,
+            "min_frame_std": args.min_frame_std,
+            "min_mar_std": args.min_mar_std,
+            "min_mar_range": args.min_mar_range,
             "roi_dir": str(roi_root),
             "clips_dir": str(clips_dir),
         }
@@ -883,6 +1505,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     _resolve_manifest_path(r["roi_path"]).is_file() for r in cached_rows
                 ):
                     manifest_rows.extend(cached_rows)
+                    if args.export_audio_qa > 0:
+                        cached_vid = Path(cached_done.get("video_path", ""))
+                        if cached_vid.is_file():
+                            for r in cached_rows:
+                                source_videos_by_id[r["id"]] = cached_vid
                     for r in cached_rows:
                         speaker_sec[speaker_id] += float(r["duration_sec"])
                     rejected_counts.update(cached_done.get("rejected", {}))
@@ -941,7 +1568,17 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 max_duration=args.max_duration,
                 min_avg_logprob=args.min_avg_logprob,
                 max_no_speech_prob=args.max_no_speech_prob,
+                max_no_speech_prob_confident=args.max_no_speech_prob_confident,
+                confident_logprob=args.confident_logprob,
+                filter_hallucinations=True,
                 filter_non_vi=not args.no_filter_non_vi,
+                min_wps=args.min_wps,
+                max_wps=args.max_wps,
+                max_internal_pause=args.max_internal_pause,
+                target_chunk_sec=args.target_chunk_sec,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+                batch_size=args.batch_size,
                 video_identity=vid_identity,
             )
         except Exception as exc:  # noqa: BLE001 - skip video with failed audio/ASR and continue batch
@@ -979,6 +1616,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     max_face_jump=args.max_face_jump,
                     max_missing_face_ratio=args.max_missing_face_ratio,
                     detector=args.detector,
+                    max_mouth_box_jump=args.max_mouth_box_jump,
+                    max_roi_diff=args.max_roi_diff,
+                    max_roi_diff_ratio=args.max_roi_diff_ratio,
+                    hard_roi_diff=args.hard_roi_diff,
+                    min_frame_std=args.min_frame_std,
+                    min_mar_std=args.min_mar_std,
+                    min_mar_range=args.min_mar_range,
                     resume=resume,
                 )
                 future_to_meta[fut] = (seg_idx, clip_path, roi_path)
@@ -1018,13 +1662,20 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
         vid_rows = [vid_results[seg_idx] for seg_idx in sorted(vid_results)]
         manifest_rows.extend(vid_rows)
+        for r in vid_rows:
+            source_videos_by_id[r["id"]] = video_path
 
         # Chỉ lưu done-cache khi không có lỗi kỹ thuật segment_error để lần sau tự chạy lại.
         if vid_rejected_counts.get("segment_error", 0) == 0:
             cache_dir.mkdir(parents=True, exist_ok=True)
             write_json(
                 done_cache_path,
-                {"meta": done_meta, "rows": vid_rows, "rejected": dict(vid_rejected_counts)},
+                {
+                    "meta": done_meta,
+                    "video_path": str(video_path),
+                    "rows": vid_rows,
+                    "rejected": dict(vid_rejected_counts),
+                },
             )
         else:
             print(
@@ -1037,8 +1688,17 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         _write_progress_outputs(out_manifest, manifest_rows, speaker_sec, rejected_counts)
 
     summary = _write_progress_outputs(out_manifest, manifest_rows, speaker_sec, rejected_counts)
+    if args.export_audio_qa > 0:
+        qa_out_dir = roi_root.parent / "audio_qa"
+        _export_audio_qa_clips(
+            manifest_rows,
+            source_videos_by_id,
+            qa_out_dir,
+            num_clips=args.export_audio_qa,
+        )
     print(
         f"[Source2] Done: {summary['total_clips']} clips | {summary['total_hours']:.2f}h "
+        f"| m25={summary['multiple_of_25_frames_ratio']*100:.1f}% "
         f"(target >= 4.0h: {'PASS' if summary['target_hours_met'] else 'NEED MORE'})",
         flush=True,
     )

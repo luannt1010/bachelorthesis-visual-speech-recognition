@@ -16,6 +16,7 @@ from src.data.sources import validate_manifest_consistency
 from src.data.tokenizer import CharTokenizer
 from src.preprocess.mouth_roi import (
     MouthDetection,
+    _landmarks_to_mouth_detection,
     build_visual_qa_contact_sheet,
     extract_mouth_roi_from_frames,
     interpolate_detections,
@@ -456,6 +457,56 @@ class TestT1PreprocessAndExtractROI(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 validate_manifest_consistency([p_5h, p_10h, p_30h])
             self.assertIn(base_rows[0]["roi_path"], str(ctx.exception))
+
+    def test_mar_calculation_and_roi_quality_stats(self):
+        class _Pt:
+            def __init__(self, x: float, y: float) -> None:
+                self.x = x
+                self.y = y
+
+        landmarks = [_Pt(0.5, 0.5) for _ in range(468)]
+        # Eyes for roll=0
+        landmarks[33] = _Pt(0.35, 0.35)
+        landmarks[133] = _Pt(0.42, 0.35)
+        landmarks[362] = _Pt(0.58, 0.35)
+        landmarks[263] = _Pt(0.65, 0.35)
+        # Lip corners: width = 0.2 * 100 = 20px
+        landmarks[61] = _Pt(0.40, 0.65)
+        landmarks[291] = _Pt(0.60, 0.65)
+        # Inner lip vertical gaps: 0.05 * 100 = 5px -> MAR = 5/20 = 0.25
+        for upper, lower in ((13, 14), (82, 87), (312, 317)):
+            landmarks[upper] = _Pt(0.50, 0.625)
+            landmarks[lower] = _Pt(0.50, 0.675)
+
+        det = _landmarks_to_mouth_detection(landmarks, w=100, h=100)
+        self.assertIsNotNone(det.mar)
+        self.assertAlmostEqual(det.mar, 0.25, places=4)
+
+        with patch.dict(sys.modules, {"cv2": None, "mediapipe": None}):
+            frames = np.full((6, 120, 120, 3), 100, dtype=np.uint8)
+            for t in range(6):
+                frames[t, 40:80, 40:80] = 60 + t * 20
+
+            def _det_with_mar(_frame: np.ndarray, idx: int) -> MouthDetection | None:
+                if idx == 0:
+                    return None
+                return MouthDetection(cx=60.0, cy=60.0, side=48.0, mar=0.05 + idx * 0.04)
+
+            _, stats = extract_mouth_roi_from_frames(
+                frames,
+                precropped_lip_roi=False,
+                face_detector_fn=_det_with_mar,
+            )
+            self.assertTrue(stats["edge_missing_face"])
+            self.assertAlmostEqual(stats["max_box_jump_ratio"], 0.0, places=5)
+            self.assertIn("max_roi_frame_diff", stats)
+            self.assertIn("median_roi_frame_diff", stats)
+            self.assertIn("roi_diff_spike_ratio", stats)
+            self.assertIn("min_frame_std", stats)
+            self.assertIsNotNone(stats["mar_std"])
+            self.assertGreater(stats["mar_std"], 0.04)
+            self.assertGreater(stats["mar_p95_p05"], 0.10)
+            self.assertAlmostEqual(stats["mar_max"], 0.25, places=4)
 
 
 if __name__ == "__main__":
