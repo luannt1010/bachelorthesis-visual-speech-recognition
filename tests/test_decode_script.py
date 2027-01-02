@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import io
 import subprocess
@@ -141,6 +142,12 @@ class TestDecodeScript(unittest.TestCase):
         # Thiếu ctc_weight = 0.0 như TrainConfig: head có trong checkpoint nhưng chưa được train.
         self.assertFalse(decode.trained_with_ctc({"train": {}}, state))
         self.assertEqual(decode.train_ctc_weight({"train": {}}), TrainConfig().ctc_weight)
+
+    def test_ctc_pre_beam_must_be_positive(self):
+        for value in ("0", "-1"):
+            with (self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()),
+                  self.assertRaises(SystemExit)):
+                decode.parse_args(["--run-dir", "unused", "--ctc-pre-beam", value])
 
     def test_ctc_only_checkpoint_is_decoded_by_ctc_greedy_only(self):
         from scripts import aggregate_benchmark

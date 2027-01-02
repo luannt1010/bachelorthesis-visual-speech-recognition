@@ -160,9 +160,19 @@ class TestBeamSearch(unittest.TestCase):
                 )
                 self.assertEqual(hyp, [A, EOS])
 
+        # ``ctc_pre_beam`` nhỏ: EOS nằm ngoài top-K của attention nhưng vẫn phải được chấm.
+        for pre_beam in (1, 2, VOCAB - 1):
+            with self.subTest(ctc_pre_beam=pre_beam):
+                hyp = _run(
+                    decoder, max_len=8, beam_size=3, length_penalty=1.0,
+                    ctc_log_probs=ctc_log_probs, ctc_weight=0.3, ctc_pre_beam=pre_beam,
+                )
+                self.assertEqual(hyp, [A, EOS])
+
     def test_rejects_invalid_arguments(self):
         decoder = ScriptedDecoder({}, default={EOS: 1.0})
-        for kwargs in ({"beam_size": 0}, {"ctc_weight": 1.5}, {"ctc_weight": 0.5}, {"length_penalty": -1}):
+        for kwargs in ({"beam_size": 0}, {"ctc_weight": 1.5}, {"ctc_weight": 0.5}, {"length_penalty": -1},
+                       {"ctc_pre_beam": 0}, {"ctc_pre_beam": -1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 _run(decoder, max_len=3, **kwargs)
 

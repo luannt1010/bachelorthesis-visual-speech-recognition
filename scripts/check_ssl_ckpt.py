@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import sys
 import urllib.request
@@ -82,7 +83,9 @@ def describe_state(state: dict, model_cfg) -> dict:
 def inspect_checkpoint(path: Path) -> dict:
     import torch
 
-    checkpoint = torch.load(str(path), map_location="cpu", weights_only=False)
+    # PyTorch < 1.13 (env ``avhubert``) chưa có tham số ``weights_only``.
+    kwargs = {"weights_only": False} if "weights_only" in inspect.signature(torch.load).parameters else {}
+    checkpoint = torch.load(str(path), map_location="cpu", **kwargs)
     cfg = checkpoint.get("cfg")
     if cfg is None and checkpoint.get("args") is not None:
         cfg = {"model": vars(checkpoint["args"])}
