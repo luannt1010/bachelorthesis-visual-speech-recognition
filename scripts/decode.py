@@ -76,7 +76,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Trọng số CTC prefix trong beam search (cần checkpoint có ctc_head)")
     parser.add_argument("--length-penalty", type=float, default=1.0)
     parser.add_argument("--ctc-pre-beam", type=int, default=None,
-                        help="Số token tính điểm CTC mỗi bước (mặc định cả từ điển)")
+                        help="Số token ngoài EOS tính điểm CTC mỗi bước, >= 1 (mặc định cả từ điển)")
     parser.add_argument("--max-len", type=int, help="Mặc định train.max_decode_len của run")
     parser.add_argument("--max-len-ratio", type=_ratio, default=FROM_CONFIG,
                         help="Token tối đa / frame video; 'none' để tắt (mặc định theo config, 1.3)")
@@ -91,6 +91,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--beam-size and --batch-size must be positive")
     if not 0.0 <= args.ctc_weight <= 1.0:
         parser.error("--ctc-weight must be in [0, 1]")
+    if args.ctc_pre_beam is not None and args.ctc_pre_beam < 1:
+        parser.error("--ctc-pre-beam must be >= 1")
     if args.method != "beam" and args.ctc_weight > 0:
         parser.error("--ctc-weight needs --method beam")
     return args

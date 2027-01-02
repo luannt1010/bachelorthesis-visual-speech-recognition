@@ -90,13 +90,15 @@ class CTCPrefixScorer:
         return new_r_n, new_r_b, psi
 
 
-def _validate(beam_size, ctc_weight, length_penalty):
+def _validate(beam_size, ctc_weight, length_penalty, ctc_pre_beam=None):
     if beam_size < 1:
         raise ValueError("beam_size must be positive")
     if not 0.0 <= ctc_weight <= 1.0:
         raise ValueError("ctc_weight must be in [0, 1]")
     if length_penalty < 0:
         raise ValueError("length_penalty must be non-negative")
+    if ctc_pre_beam is not None and ctc_pre_beam < 1:
+        raise ValueError("ctc_pre_beam must be None or >= 1")
 
 
 def _beam_search_one(decoder, enc_out, enc_mask, limit, beam_size, scorer, ctc_weight,
@@ -141,7 +143,14 @@ def _beam_search_one(decoder, enc_out, enc_mask, limit, beam_size, scorer, ctc_w
             if ctc_pre_beam is None or ctc_pre_beam >= vocab_size:
                 cand = torch.arange(vocab_size, device=device).expand(n, -1)
             else:
-                cand = att.topk(ctc_pre_beam, dim=-1).indices
+                # Luôn giữ EOS: decoder bị lặp có thể đẩy EOS khỏi top-K, khi đó CTC
+                # không kết thúc câu sớm được.
+                non_eos = att.clone()
+                non_eos[:, eos] = NEG_INF
+                cand = torch.cat(
+                    (non_eos.topk(ctc_pre_beam, dim=-1).indices, torch.full((n, 1), eos, device=device)),
+                    dim=-1,
+                )
             att_c = att.gather(1, cand)
             cand_r_n, cand_r_b, ctc_c = scorer.extend(r_n, r_b, last_label, cand)
             eos_score = scorer.full_score(r_n, r_b)
@@ -212,9 +221,10 @@ def beam_search(
     bắt buộc khi ``ctc_weight > 0``. ``blank_id`` mặc định là ``decoder.pad_id``
     (cùng quy ước ``nn.CTCLoss(blank=pad_id)`` của trainer). ``length_penalty``
     là số mũ ``α`` khi chuẩn hóa ``score / len^α``. ``ctc_pre_beam`` giới hạn số
-    token được tính điểm CTC ở mỗi bước (mặc định cả từ điển).
+    token (ngoài EOS) được tính điểm CTC ở mỗi bước, EOS luôn được tính thêm
+    (mặc định cả từ điển).
     """
-    _validate(beam_size, ctc_weight, length_penalty)
+    _validate(beam_size, ctc_weight, length_penalty, ctc_pre_beam)
     use_ctc = ctc_weight > 0.0
     if use_ctc and ctc_log_probs is None:
         raise ValueError("ctc_weight > 0 requires ctc_log_probs")

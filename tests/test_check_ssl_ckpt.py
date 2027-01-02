@@ -41,6 +41,35 @@ class TestCheckSSLCheckpoint(unittest.TestCase):
         with patch.object(sys, "stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
             check_ssl_ckpt.main(["--download", "base_lrs3_iter5.pt"])
 
+    def test_inspect_checkpoint_supports_old_and_new_torch_load(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        checkpoint = {"model": {"label_embs_concat": torch.zeros(4, 2)},
+                      "cfg": {"model": {"_name": "av_hubert"}}}
+        calls = []
+
+        def old_load(f, map_location=None, pickle_module=None, **pickle_load_args):
+            # PyTorch < 1.13 chuyển tham số lạ thẳng cho Unpickler -> TypeError.
+            if pickle_load_args:
+                raise TypeError("unexpected keyword argument")
+            calls.append("old")
+            return checkpoint
+
+        def new_load(f, map_location=None, *, weights_only=None):
+            calls.append(weights_only)
+            return checkpoint
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ssl.pt"
+            path.write_bytes(b"checkpoint")
+            for load in (old_load, new_load):
+                with self.subTest(load=load.__name__), patch.object(torch, "load", load):
+                    info = check_ssl_ckpt.inspect_checkpoint(path)
+                    self.assertEqual(info["kind"], "SSL pretrain")
+        self.assertEqual(calls, ["old", False])
+
 
 if __name__ == "__main__":
     unittest.main()
